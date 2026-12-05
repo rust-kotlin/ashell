@@ -25,6 +25,7 @@ use alacritty_terminal::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use gpui::Keystroke;
+use portable_pty::PtySize;
 
 use crate::session::config::Session;
 use crate::sftp::{PreviewData, RemoteEntry};
@@ -708,7 +709,7 @@ fn sanitize_notification_text(text: &str) -> Option<String> {
 #[derive(Debug)]
 pub enum BackendCommand {
     Input(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+    Resize(PtySize),
     SampleMetrics,
     SampleProcesses,
     SamplePorts,
@@ -927,6 +928,8 @@ pub struct TerminalTab {
     term: Term<TerminalListener>,
     pub cols: u16,
     pub rows: u16,
+    pub(crate) layout_font_size: Option<f32>,
+    pty_pixel_size: (u16, u16),
     prompt_input: Option<PromptInputState>,
     click_cursor_prediction: Option<ClickCursorPrediction>,
     pub backend: std::sync::Arc<std::sync::Mutex<BackendTx>>,
@@ -1423,6 +1426,24 @@ mod terminal_tab_backend_tests {
             ),
             events_rx,
         )
+    }
+
+    #[test]
+    fn updates_pty_pixels_even_when_the_grid_stays_the_same() {
+        let (mut tab, _) = pending_tab();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tab.set_backend(BackendTx::Local(tx));
+        let size = portable_pty::PtySize {
+            pixel_width: 1550,
+            pixel_height: 997,
+            ..tab.pty_size()
+        };
+
+        assert!(!tab.resize_pty(size));
+        assert_eq!(tab.pty_size(), size);
+        assert!(matches!(rx.try_recv(), Ok(super::BackendCommand::Resize(sent)) if sent == size));
+        assert!(!tab.resize_pty(size));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -2174,6 +2195,8 @@ impl TerminalTab {
             term: new_term(100, 30, shared_backend.clone(), id, events.clone()),
             cols: 100,
             rows: 30,
+            layout_font_size: None,
+            pty_pixel_size: (0, 0),
             prompt_input: None,
             click_cursor_prediction: None,
             backend: shared_backend,
@@ -2411,12 +2434,33 @@ impl TerminalTab {
         next
     }
 
+    pub(crate) fn pty_size(&self) -> PtySize {
+        PtySize {
+            cols: self.cols,
+            rows: self.rows,
+            pixel_width: self.pty_pixel_size.0,
+            pixel_height: self.pty_pixel_size.1,
+        }
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
-        let new_cols = cols.max(1);
-        let new_rows = rows.max(1);
-        if self.cols != new_cols || self.rows != new_rows {
-            self.cols = new_cols;
-            self.rows = new_rows;
+        self.resize_pty(PtySize {
+            cols,
+            rows,
+            ..self.pty_size()
+        })
+    }
+
+    pub(crate) fn resize_pty(&mut self, mut size: PtySize) -> bool {
+        size.cols = size.cols.max(1);
+        size.rows = size.rows.max(1);
+        if self.pty_size() == size {
+            return false;
+        }
+        let grid_changed = (self.cols, self.rows) != (size.cols, size.rows);
+        if grid_changed {
+            self.cols = size.cols;
+            self.rows = size.rows;
             self.clear_click_cursor_prediction();
             tracing::info!(
                 "[ui] terminal resized to {}x{} (cols x rows)",
@@ -2425,11 +2469,10 @@ impl TerminalTab {
             );
             self.term.resize(TerminalSize::new(self.cols, self.rows));
             self.cleanup_initial_blank_scrollback();
-            self.send_backend(BackendCommand::Resize { cols, rows });
-            true
-        } else {
-            false
         }
+        self.pty_pixel_size = (size.pixel_width, size.pixel_height);
+        self.send_backend(BackendCommand::Resize(size));
+        grid_changed
     }
 
     pub fn cursor_state(&self) -> Option<CursorState> {

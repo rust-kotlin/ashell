@@ -91,7 +91,7 @@ pub fn spawn_serial_client(
                         let _ = port_write.flush();
                     }
                     BackendCommand::Close => break,
-                    BackendCommand::Resize { .. }
+                    BackendCommand::Resize(_)
                     | BackendCommand::SampleMetrics
                     | BackendCommand::SampleProcesses
                     | BackendCommand::SamplePorts

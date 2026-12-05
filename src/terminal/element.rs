@@ -656,9 +656,16 @@ impl Element for TerminalElement {
         let rows = (bounds.size.height.as_f32() / self.line_height.as_f32())
             .floor()
             .max(1.0) as u16;
+        let scale = window.scale_factor();
+        let size = portable_pty::PtySize {
+            cols,
+            rows,
+            pixel_width: (f32::from(cols) * self.cell_width.as_f32() * scale).round() as u16,
+            pixel_height: (f32::from(rows) * self.line_height.as_f32() * scale).round() as u16,
+        };
         let resized_snapshot = view.update(cx, |this, cx| {
             this.terminal_bounds.insert(tab_id.clone(), bounds);
-            this.resize_terminal_for_layout(&tab_id, cols, rows, cx)
+            this.resize_terminal_for_layout(&tab_id, size, self.font_size.as_f32(), cx)
         });
         if let Some(snapshot) = resized_snapshot {
             self.snapshot = snapshot;

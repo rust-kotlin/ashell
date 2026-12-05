@@ -367,8 +367,10 @@ async fn run_ssh(
                             break;
                         }
                     }
-                    Some(BackendCommand::Resize { cols, rows }) => {
-                        let _ = channel.window_change(cols.into(), rows.into(), 0, 0).await;
+                    Some(BackendCommand::Resize(size)) => {
+                        let _ = channel.window_change(
+                            size.cols.into(), size.rows.into(), size.pixel_width.into(), size.pixel_height.into(),
+                        ).await;
                     }
                     Some(BackendCommand::SampleMetrics) => {
                         let handle_clone = handle.clone();

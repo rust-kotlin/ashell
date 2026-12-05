@@ -432,7 +432,7 @@ pub(crate) struct Ashell {
     pub(crate) events_tx: mpsc::Sender<BackendEvent>,
     pub(crate) last_window_size: Option<gpui::Size<Pixels>>,
     pub(crate) last_sidebar_width: Option<Pixels>,
-    pub(crate) pending_local_terminal_resizes: HashMap<String, (u16, u16)>,
+    pub(crate) pending_local_terminal_resizes: HashMap<String, portable_pty::PtySize>,
     pub(crate) local_terminal_resize_task: Option<gpui::Task<()>>,
     pub(crate) hovered_url: Option<HoveredUrl>,
     pub(crate) link_modifier_pressed: bool,

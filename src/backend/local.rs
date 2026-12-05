@@ -470,21 +470,13 @@ fn resolve_git_bash() -> Option<PathBuf> {
 
 pub fn spawn_local_terminal_at(
     tab_id: String,
-    cols: u16,
-    rows: u16,
+    size: PtySize,
     events: GuardedBackendEventSender,
     initial_directory: Option<&Path>,
     shell: LocalTerminalShell,
 ) -> Result<BackendTx> {
     let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .context("open local PTY")?;
+    let pair = pty_system.openpty(size).context("open local PTY")?;
 
     let launch = resolve_local_terminal_shell(shell).context("resolve local shell")?;
     let mut cmd = CommandBuilder::new(&launch.executable);
@@ -616,13 +608,8 @@ pub fn spawn_local_terminal_at(
                         }
                         let _ = writer.flush();
                     }
-                    BackendCommand::Resize { cols, rows } => {
-                        let _ = master.resize(PtySize {
-                            rows,
-                            cols,
-                            pixel_width: 0,
-                            pixel_height: 0,
-                        });
+                    BackendCommand::Resize(size) => {
+                        let _ = master.resize(size);
                     }
                     BackendCommand::Close => break,
                     BackendCommand::SampleMetrics

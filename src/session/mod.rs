@@ -483,44 +483,40 @@ impl Ashell {
     pub(crate) fn resize_terminal_for_layout(
         &mut self,
         tab_id: &str,
-        cols: u16,
-        rows: u16,
+        size: portable_pty::PtySize,
+        font_size: f32,
         cx: &mut Context<Self>,
     ) -> Option<RenderSnapshot> {
-        if !valid_terminal_layout_size(cols, rows) {
+        if !valid_terminal_layout_size(size.cols, size.rows) {
             return None;
         }
 
-        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-            return None;
-        };
+        let tab_index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
 
-        if self.tabs[tab_index].kind != TabKind::Local {
-            let keyword_highlight = self.config.keyword_highlight();
-            if self.tabs[tab_index].resize(cols, rows) {
-                return Some(self.tabs[tab_index].render_snapshot(keyword_highlight));
-            }
-            return None;
-        }
-
-        let backend_start_pending = self.tabs[tab_index].backend_start_pending();
-        if !backend_start_pending
-            && self.tabs[tab_index].cols == cols
-            && self.tabs[tab_index].rows == rows
-        {
+        let tab = &mut self.tabs[tab_index];
+        let font_changed = tab
+            .layout_font_size
+            .replace(font_size)
+            .is_some_and(|size| size != font_size);
+        let defer_resize = tab.kind == TabKind::Local
+            && (tab.backend_start_pending() || (!font_changed && tab.pty_size() != size));
+        if !defer_resize {
             self.pending_local_terminal_resizes.remove(tab_id);
             if self.pending_local_terminal_resizes.is_empty() {
                 self.local_terminal_resize_task = None;
             }
+            let keyword_highlight = self.config.keyword_highlight();
+            if tab.resize_pty(size) {
+                return Some(tab.render_snapshot(keyword_highlight));
+            }
             return None;
         }
 
-        let requested_size = (cols, rows);
-        if self.pending_local_terminal_resizes.get(tab_id) == Some(&requested_size) {
+        if self.pending_local_terminal_resizes.get(tab_id) == Some(&size) {
             return None;
         }
         self.pending_local_terminal_resizes
-            .insert(tab_id.to_string(), requested_size);
+            .insert(tab_id.to_string(), size);
 
         self.local_terminal_resize_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -530,7 +526,7 @@ impl Ashell {
                 let pending = std::mem::take(&mut this.pending_local_terminal_resizes);
                 this.local_terminal_resize_task = None;
                 let mut changed = false;
-                for (tab_id, (cols, rows)) in pending {
+                for (tab_id, size) in pending {
                     let Some(tab_index) = this
                         .tabs
                         .iter()
@@ -540,9 +536,9 @@ impl Ashell {
                     };
 
                     if this.tabs[tab_index].backend_start_pending() {
-                        changed |= this.start_pending_local_terminal(tab_index, cols, rows);
+                        changed |= this.start_pending_local_terminal(tab_index, size);
                     } else {
-                        changed |= this.tabs[tab_index].resize(cols, rows);
+                        changed |= this.tabs[tab_index].resize_pty(size);
                     }
                 }
                 if changed {
@@ -554,14 +550,18 @@ impl Ashell {
     }
 
     /// Starts a local shell only after its pane has a stable grid size.
-    fn start_pending_local_terminal(&mut self, tab_index: usize, cols: u16, rows: u16) -> bool {
+    fn start_pending_local_terminal(
+        &mut self,
+        tab_index: usize,
+        size: portable_pty::PtySize,
+    ) -> bool {
         if !self.tabs[tab_index].backend_start_pending() {
             return false;
         }
 
         // Resize the emulator before spawning the shell so its first output is
         // interpreted with exactly the same dimensions as the PTY.
-        self.tabs[tab_index].resize(cols, rows);
+        self.tabs[tab_index].resize_pty(size);
         let tab_id = self.tabs[tab_index].id.clone();
         let local_cwd = self.tabs[tab_index]
             .local_cwd
@@ -572,8 +572,7 @@ impl Ashell {
 
         match local::spawn_local_terminal_at(
             tab_id.clone(),
-            cols,
-            rows,
+            size,
             backend_events,
             local_cwd.as_deref(),
             shell,
@@ -587,7 +586,6 @@ impl Ashell {
                         terminal = local_terminal_shell_label(shell)
                     )
                     .to_string()
-                    .into()
                 } else {
                     "local shell".into()
                 };
@@ -1732,8 +1730,7 @@ impl Ashell {
             local_shell_fallback = fallback;
             match local::spawn_local_terminal_at(
                 tab_id.to_string(),
-                cols,
-                rows,
+                self.tabs[ix].pty_size(),
                 backend_events,
                 local_cwd.as_deref(),
                 shell,
@@ -1748,14 +1745,11 @@ impl Ashell {
                             terminal = local_terminal_shell_label(shell)
                         )
                         .to_string()
-                        .into()
                     } else {
                         "local shell".into()
                     };
                     self.tabs[ix].disconnected_reason = None;
                     self.tabs[ix].local_cwd = local_cwd;
-                    // Resize the new PTY to match the pane dimensions.
-                    self.tabs[ix].send_backend(BackendCommand::Resize { cols, rows });
                 }
                 Err(err) => {
                     self.status = format!("failed to reopen local terminal: {err:#}").into();
@@ -2631,14 +2625,13 @@ impl Ashell {
         if let Some(current_sys_id) = &self.system_tab_id {
             if let Some(group) = active_group {
                 let pane_tab_ids = group.pane_root.tab_ids();
-                if pane_tab_ids.contains(&current_sys_id.as_str()) {
-                    if self
+                if pane_tab_ids.contains(&current_sys_id.as_str())
+                    && self
                         .tabs
                         .iter()
                         .any(|t| &t.id == current_sys_id && t.kind == TabKind::Ssh && t.connected)
-                    {
-                        return;
-                    }
+                {
+                    return;
                 }
             }
         }
