@@ -20,7 +20,7 @@ use rust_i18n::t;
 use crate::{
     Ashell,
     app::controls::{pointer_button, pointer_switch, ui_rems},
-    session::config::AuthMethod,
+    session::{FONT_SIZE_STEP, config::AuthMethod, format_font_size},
     system::{RemoteProcess, format_bytes},
     text_encoding::{FILE_ENCODINGS, TERMINAL_ENCODINGS, TextEncoding},
 };
@@ -3576,9 +3576,9 @@ impl Ashell {
                                                                 h_flex()
                                                                     .items_center()
                                                                     .gap_3()
-                                                                    .child(pointer_button("ui-font-size-down").label("-").on_click(window.listener_for(&view, |this, _, _, cx| this.change_ui_font_size(-1.0, cx))))
-                                                                    .child(div().min_w(px(64.)).text_center().child(format!("{:.0}px", view.read(cx).ui_font_size)))
-                                                                    .child(pointer_button("ui-font-size-up").label("+").on_click(window.listener_for(&view, |this, _, _, cx| this.change_ui_font_size(1.0, cx))))
+                                                                    .child(pointer_button("ui-font-size-down").label("-").on_click(window.listener_for(&view, |this, _, _, cx| this.change_ui_font_size(-FONT_SIZE_STEP, cx))))
+                                                                    .child(div().min_w(px(64.)).text_center().child(format_font_size(view.read(cx).ui_font_size)))
+                                                                    .child(pointer_button("ui-font-size-up").label("+").on_click(window.listener_for(&view, |this, _, _, cx| this.change_ui_font_size(FONT_SIZE_STEP, cx))))
                                                                     .into_any_element()
                                                             }
                                                         })
@@ -3593,9 +3593,9 @@ impl Ashell {
                                                                 h_flex()
                                                                     .items_center()
                                                                     .gap_3()
-                                                                    .child(pointer_button("terminal-font-size-down").label("-").on_click(window.listener_for(&view, |this, _, _, cx| this.change_terminal_font_size(-1.0, cx))))
-                                                                    .child(div().min_w(px(64.)).text_center().child(format!("{:.0}px", view.read(cx).terminal_font_size)))
-                                                                    .child(pointer_button("terminal-font-size-up").label("+").on_click(window.listener_for(&view, |this, _, _, cx| this.change_terminal_font_size(1.0, cx))))
+                                                                    .child(pointer_button("terminal-font-size-down").label("-").on_click(window.listener_for(&view, |this, _, _, cx| this.change_terminal_font_size(-FONT_SIZE_STEP, cx))))
+                                                                    .child(div().min_w(px(64.)).text_center().child(format_font_size(view.read(cx).terminal_font_size)))
+                                                                    .child(pointer_button("terminal-font-size-up").label("+").on_click(window.listener_for(&view, |this, _, _, cx| this.change_terminal_font_size(FONT_SIZE_STEP, cx))))
                                                                     .into_any_element()
                                                             }
                                                         })

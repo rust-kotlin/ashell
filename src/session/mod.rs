@@ -26,6 +26,11 @@ use crate::{
 };
 
 const MIN_TERMINAL_GRID_DIMENSION: u16 = 2;
+pub(crate) const FONT_SIZE_STEP: f32 = 0.5;
+
+pub(crate) fn format_font_size(size: f32) -> String {
+    format!("{size}px")
+}
 
 fn valid_terminal_layout_size(cols: u16, rows: u16) -> bool {
     cols >= MIN_TERMINAL_GRID_DIMENSION && rows >= MIN_TERMINAL_GRID_DIMENSION
@@ -979,19 +984,27 @@ impl Ashell {
     }
 
     pub(crate) fn change_terminal_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.terminal_font_size = (self.terminal_font_size + delta).clamp(10.0, 24.0);
+        let size = (self.terminal_font_size + delta).clamp(10.0, 24.0);
+        if size == self.terminal_font_size {
+            return;
+        }
+        self.terminal_font_size = size;
         self.config.set_terminal_font_size(self.terminal_font_size);
         self.save_preferences_background();
-        self.status = format!("terminal font size: {:.0}px", self.terminal_font_size).into();
+        self.status = format!("terminal font size: {}", format_font_size(size)).into();
         cx.notify();
     }
 
     pub(crate) fn change_ui_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.ui_font_size = (self.ui_font_size + delta).clamp(10.0, 28.0);
+        let size = (self.ui_font_size + delta).clamp(10.0, 28.0);
+        if size == self.ui_font_size {
+            return;
+        }
+        self.ui_font_size = size;
         self.config.set_ui_font_size(self.ui_font_size);
         self.save_preferences_background();
         Theme::global_mut(cx).font_size = px(self.ui_font_size);
-        self.status = format!("UI font size: {:.0}px", self.ui_font_size).into();
+        self.status = format!("UI font size: {}", format_font_size(size)).into();
         cx.notify();
     }
 
@@ -2825,6 +2838,20 @@ mod tests {
     use base64::Engine as _;
 
     use super::parse_local_directory_title;
+
+    #[test]
+    fn font_step_labels_preserve_half_pixels() {
+        let base = 12.0;
+        assert_eq!(super::format_font_size(base), "12px");
+        assert_eq!(
+            super::format_font_size(base + super::FONT_SIZE_STEP),
+            "12.5px"
+        );
+        assert_eq!(
+            super::format_font_size(base - super::FONT_SIZE_STEP),
+            "11.5px"
+        );
+    }
 
     #[test]
     fn local_directory_title_accepts_plain_and_base64_paths() {
