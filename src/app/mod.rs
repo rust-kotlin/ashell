@@ -386,6 +386,9 @@ pub(crate) struct Ashell {
     pub(crate) terminal_panel_bounds: Option<Bounds<Pixels>>,
     pub(crate) terminal_bounds: HashMap<String, Bounds<Pixels>>,
     pub(crate) terminal_selecting: bool,
+    pub(crate) terminal_mouse_presses:
+        HashMap<gpui::MouseButton, terminal::input::TerminalMousePress>,
+    pub(crate) terminal_mouse_hover_cell: Option<(String, (usize, usize))>,
     pub(crate) dragging_splitter: Option<Vec<usize>>,
     pub(crate) drag_split_origin: Option<gpui::Point<Pixels>>,
     pub(crate) terminal_marked_text: Option<String>,
@@ -919,6 +922,8 @@ impl Ashell {
             terminating_processes: HashSet::new(),
             terminal_bounds: HashMap::new(),
             terminal_selecting: false,
+            terminal_mouse_presses: HashMap::new(),
+            terminal_mouse_hover_cell: None,
             terminal_marked_text: None,
             dragging_splitter: None,
             drag_split_origin: None,
@@ -1148,9 +1153,11 @@ impl Ashell {
     }
 
     fn expire_terminal_activity(&mut self, now: Instant) -> bool {
-        self.tabs.iter_mut().fold(false, |changed, tab| {
-            tab.expire_output_activity(now) || changed
-        })
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            changed |= tab.expire_output_activity(now);
+        }
+        changed
     }
 
     /// Dispatch a terminal notification and retain its unread state while its tab is hidden.
@@ -1593,6 +1600,15 @@ impl Ashell {
                     }
                 }
                 BackendEvent::Closed { tab_id, reason } => {
+                    self.terminal_mouse_presses
+                        .retain(|_, press| press.tab_id() != tab_id);
+                    if self
+                        .terminal_mouse_hover_cell
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &tab_id)
+                    {
+                        self.terminal_mouse_hover_cell = None;
+                    }
                     let is_graceful_exit =
                         reason == "local shell closed" || reason == "ssh session closed";
                     if is_graceful_exit {

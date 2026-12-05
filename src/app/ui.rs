@@ -5225,8 +5225,28 @@ impl Ashell {
                         MouseButton::Right,
                         cx.listener(Self::on_terminal_right_click),
                     )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event, window, cx| {
+                            this.on_terminal_mouse_down(event, window, cx);
+                        }),
+                    )
                     .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(Self::on_terminal_mouse_up_out),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Middle,
+                        cx.listener(Self::on_terminal_mouse_up_out),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Right,
+                        cx.listener(Self::on_terminal_mouse_up_out),
+                    )
                     .on_key_down(cx.listener(Self::on_terminal_key_down))
                     .on_action(cx.listener(Self::on_terminal_tab_action))
                     .on_action(cx.listener(Self::on_terminal_backtab_action))
@@ -5256,14 +5276,10 @@ impl Ashell {
                 }
                 let is_focused = path == this.focused_pane_path.as_slice();
                 let keyword_highlight = this.config.keyword_highlight();
-                let snapshot = this
-                    .tabs
-                    .iter()
-                    .find(|t| &t.id == tab_id)
-                    .map(|t| t.render_snapshot(keyword_highlight));
-                let Some(snapshot) = snapshot else {
+                let Some(tab) = this.tabs.iter().find(|t| &t.id == tab_id) else {
                     return div().into_any_element();
                 };
+                let snapshot = tab.render_snapshot(keyword_highlight);
                 let tab_id_clone2 = tab_id.clone();
                 let focus_handle = this.focus_handle.clone();
                 let marked_text = if is_focused {
@@ -5284,7 +5300,9 @@ impl Ashell {
                     .pl(px(8.))
                     .pr(px(TERMINAL_SCROLLBAR_GUTTER))
                     .overflow_hidden()
-                    .when(is_url_hovered, |d| d.cursor_pointer())
+                    .when(is_url_hovered || tab.pointer_on_link(), |d| {
+                        d.cursor_pointer()
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {

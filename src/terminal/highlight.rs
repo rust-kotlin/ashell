@@ -1149,6 +1149,34 @@ fn rendered_text_character(cell: &alacritty_terminal::term::cell::Cell) -> Optio
 }
 
 impl super::TerminalTab {
+    pub(crate) fn explicit_link_at_cell(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> Option<alacritty_terminal::term::cell::Hyperlink> {
+        use alacritty_terminal::{
+            index::{Column, Line},
+            term::cell::Flags,
+        };
+
+        if row >= usize::from(self.rows) || col >= usize::from(self.cols) {
+            return None;
+        }
+        let grid = self.term.grid();
+        let line = &grid[Line(row as i32 - grid.display_offset() as i32)];
+        let cell = &line[Column(col)];
+        let link = if col > 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            line[Column(col - 1)].hyperlink()
+        } else {
+            cell.hyperlink()
+        }?;
+        let (scheme, _) = link.uri().split_once(':')?;
+        ["http", "https", "mailto"]
+            .iter()
+            .any(|supported| scheme.eq_ignore_ascii_case(supported))
+            .then_some(link)
+    }
+
     pub(crate) fn url_at_cell(
         &self,
         row: usize,
@@ -1162,6 +1190,13 @@ impl super::TerminalTab {
         let cols = usize::from(self.cols);
         if row >= rows || col >= cols {
             return None;
+        }
+        if let Some(link) = self.explicit_link_at_cell(row, col) {
+            let cells = (0..cols)
+                .filter(|&c| self.explicit_link_at_cell(row, c).as_ref() == Some(&link))
+                .map(|c| (row, c))
+                .collect();
+            return Some((link.uri().to_string(), cells));
         }
         let grid = self.term.grid();
         let grid_line = |r: usize| Line(r as i32 - grid.display_offset() as i32);

@@ -114,6 +114,7 @@ enum OscTerminalState {
     PayloadEscape,
     Ignore,
     IgnoreEscape,
+    Csi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +129,9 @@ enum OscTerminalEvent {
     PromptEnded,
     CommandStarted,
     CommandFinished,
+    Pointer(bool),
+    ResetExtensions,
+    AlternateScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +290,14 @@ impl OscTerminalParser {
                             self.payload.clear();
                             OscTerminalState::Command
                         }
+                        b'[' => {
+                            self.command.clear();
+                            OscTerminalState::Csi
+                        }
+                        b'c' => {
+                            events.push((index + 1, OscTerminalEvent::ResetExtensions));
+                            OscTerminalState::Ground
+                        }
                         0x1b => OscTerminalState::Escape,
                         _ => OscTerminalState::Ground,
                     };
@@ -293,7 +305,7 @@ impl OscTerminalParser {
                 OscTerminalState::Command => match byte {
                     b';' if matches!(
                         self.command.as_slice(),
-                        b"0" | b"2" | b"7" | b"9" | b"99" | b"133" | b"633" | b"777"
+                        b"0" | b"2" | b"7" | b"9" | b"22" | b"99" | b"133" | b"633" | b"777"
                     ) =>
                     {
                         self.payload.clear();
@@ -357,6 +369,21 @@ impl OscTerminalParser {
                         _ => OscTerminalState::Ignore,
                     };
                 }
+                OscTerminalState::Csi => match byte {
+                    0x1b => self.state = OscTerminalState::Escape,
+                    b'?' | b'0'..=b'9' | b';' if self.command.len() < 64 => self.command.push(byte),
+                    b'h' | b'l' => {
+                        if self.command.strip_prefix(b"?").is_some_and(|modes| {
+                            modes
+                                .split(|byte| *byte == b';')
+                                .any(|mode| mode == b"1049")
+                        }) {
+                            events.push((index + 1, OscTerminalEvent::AlternateScreen));
+                        }
+                        self.reset();
+                    }
+                    _ => self.reset(),
+                },
             }
         }
 
@@ -415,6 +442,11 @@ impl OscTerminalParser {
                 })
             }
             b"99" => self.parse_osc99(trimmed),
+            b"22" => match trimmed.trim_start_matches('=') {
+                "pointer" => Some(OscTerminalEvent::Pointer(true)),
+                "" | "default" | "text" => Some(OscTerminalEvent::Pointer(false)),
+                _ => None,
+            },
             b"133" | b"633" => parse_shell_integration_event(trimmed),
             b"777" => parse_osc777(trimmed).map(OscTerminalEvent::Notification),
             _ => None,
@@ -923,6 +955,7 @@ pub struct TerminalTab {
     text_encoding: TextEncoding,
     output_decoder: StreamingDecoder,
     osc_terminal_parser: OscTerminalParser,
+    pointer: [bool; 2],
     output_activity_until: Option<Instant>,
     processor: Processor,
     term: Term<TerminalListener>,
@@ -1459,6 +1492,23 @@ mod terminal_tab_backend_tests {
         tab.feed(b"\r\nmore\r\nlines");
         tab.scroll_up_by(2);
         assert_eq!(tab.url_at_cell(2, 1).unwrap().0, url);
+    }
+
+    #[test]
+    fn recognizes_osc8_link_labels_and_tracks_the_application_pointer() {
+        let (mut tab, _) = pending_tab();
+        tab.feed(b"\x1b]8;id=docs;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\ outside");
+        let link = tab.explicit_link_at_cell(0, 2).unwrap();
+        assert_eq!(link.uri(), "https://example.com/docs");
+        assert_eq!(
+            tab.url_at_cell(0, 2).unwrap().1,
+            [(0, 0), (0, 1), (0, 2), (0, 3)]
+        );
+        assert!(tab.explicit_link_at_cell(0, 5).is_none());
+        tab.feed(b"\x1b[?1049h\x1b]22;pointer\x1b\\");
+        assert!(tab.pointer_on_link());
+        tab.feed(b"\x1b[?1049l\x1b[?1049h");
+        assert!(!tab.pointer_on_link());
     }
 
     #[test]
@@ -2190,6 +2240,7 @@ impl TerminalTab {
             text_encoding: TextEncoding::Utf8,
             output_decoder: StreamingDecoder::new(TextEncoding::Utf8),
             osc_terminal_parser: OscTerminalParser::default(),
+            pointer: [false; 2],
             output_activity_until: None,
             processor: Processor::new(),
             term: new_term(100, 30, shared_backend.clone(), id, events.clone()),
@@ -2223,16 +2274,35 @@ impl TerminalTab {
         let mut notifications = Vec::new();
         let mut processed_until = 0;
         for (event_end, event) in scan.events {
-            self.processor
-                .advance(&mut self.term, &decoded[processed_until..event_end]);
+            self.advance_terminal_bytes(&decoded[processed_until..event_end], &event);
             self.handle_osc_terminal_event(event, &mut notifications);
             processed_until = event_end;
         }
-        self.processor
-            .advance(&mut self.term, &decoded[processed_until..]);
+        self.advance_terminal_output(&decoded[processed_until..], false);
         self.cleanup_initial_blank_scrollback();
         self.reconcile_click_cursor_prediction(Instant::now());
         notifications
+    }
+
+    fn advance_terminal_bytes(&mut self, bytes: &[u8], event: &OscTerminalEvent) {
+        let needs_current_screen = matches!(
+            event,
+            OscTerminalEvent::Pointer(_)
+                | OscTerminalEvent::ResetExtensions
+                | OscTerminalEvent::AlternateScreen
+        );
+        self.advance_terminal_output(bytes, needs_current_screen);
+    }
+
+    fn advance_terminal_output(&mut self, bytes: &[u8], needs_current_screen: bool) {
+        let was_alternate = self.is_alternate_screen_active();
+        self.processor.advance(&mut self.term, bytes);
+        if needs_current_screen && self.processor.sync_timeout().sync_timeout().is_some() {
+            self.processor.stop_sync(&mut self.term);
+        }
+        if was_alternate && !self.is_alternate_screen_active() {
+            self.pointer[1] = false;
+        }
     }
 
     fn handle_osc_terminal_event(
@@ -2305,6 +2375,13 @@ impl TerminalTab {
                 self.clear_click_cursor_prediction();
                 self.prompt_input = None;
             }
+            OscTerminalEvent::Pointer(pointer) => {
+                self.pointer[usize::from(self.is_alternate_screen_active())] = pointer;
+            }
+            OscTerminalEvent::ResetExtensions => {
+                self.pointer = [false; 2];
+            }
+            OscTerminalEvent::AlternateScreen => {}
         }
     }
 
@@ -2357,6 +2434,7 @@ impl TerminalTab {
         self.prompt_input = None;
         self.clear_click_cursor_prediction();
         self.osc_terminal_parser = OscTerminalParser::default();
+        self.pointer = [false; 2];
         changed
     }
 
@@ -2429,6 +2507,7 @@ impl TerminalTab {
     pub fn advance_backend_events(&mut self) -> GuardedBackendEventSender {
         self.remote_directories = Default::default();
         self.osc_terminal_parser = OscTerminalParser::default();
+        self.pointer = [false; 2];
         let next = self.backend_events.next_generation();
         self.backend_events = next.clone();
         next
@@ -2551,6 +2630,10 @@ impl TerminalTab {
         self.term.mode().intersects(
             TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG,
         )
+    }
+
+    pub(crate) fn pointer_on_link(&self) -> bool {
+        self.display_offset() == 0 && self.pointer[usize::from(self.is_alternate_screen_active())]
     }
 
     pub fn is_alternate_screen_active(&self) -> bool {

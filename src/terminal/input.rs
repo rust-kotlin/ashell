@@ -2,9 +2,12 @@ use std::ops::Range;
 
 use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::SelectionType;
-use alacritty_terminal::term::{TermMode, cell::Flags};
+use alacritty_terminal::term::{
+    TermMode,
+    cell::{Flags, Hyperlink},
+};
 use gpui::{
-    ClipboardItem, Context, Focusable as _, KeyDownEvent, MouseButton, MouseDownEvent,
+    ClipboardItem, Context, Focusable as _, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Window, px,
 };
 
@@ -15,6 +18,57 @@ use crate::{
 
 thread_local! {
     static LAST_DRAG_SCROLL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) enum TerminalMousePress {
+    Application {
+        tab_id: String,
+        cell: (usize, usize),
+    },
+    Link {
+        tab_id: String,
+        link: Hyperlink,
+        origin: Point<Pixels>,
+    },
+}
+
+impl TerminalMousePress {
+    pub(crate) fn tab_id(&self) -> &str {
+        match self {
+            Self::Application { tab_id, .. } | Self::Link { tab_id, .. } => tab_id,
+        }
+    }
+}
+
+fn link_click_moved(origin: Point<Pixels>, position: Point<Pixels>) -> bool {
+    (position.x - origin.x).as_f32().abs() > 4.0 || (position.y - origin.y).as_f32().abs() > 4.0
+}
+
+fn last_hover_cell(
+    last_hover: &Option<(String, (usize, usize))>,
+    tab_id: &str,
+) -> Option<(usize, usize)> {
+    last_hover
+        .as_ref()
+        .and_then(|(last_tab, cell)| (last_tab == tab_id).then_some(*cell))
+}
+
+fn update_hover_cell(
+    last_hover: &mut Option<(String, (usize, usize))>,
+    tab_id: &str,
+    cell: (usize, usize),
+) -> bool {
+    if last_hover_cell(last_hover, tab_id) == Some(cell) {
+        return false;
+    }
+    if let Some((last_tab, last_cell)) = last_hover.as_mut()
+        && last_tab == tab_id
+    {
+        *last_cell = cell;
+    } else {
+        *last_hover = Some((tab_id.to_owned(), cell));
+    }
+    true
 }
 
 impl Ashell {
@@ -471,10 +525,13 @@ impl Ashell {
 
     pub(crate) fn on_terminal_right_click(
         &mut self,
-        _event: &MouseDownEvent,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.on_terminal_mouse_down(event, window, cx) {
+            return;
+        }
         if !self.config.right_click_copy_paste() {
             return;
         }
@@ -504,6 +561,73 @@ impl Ashell {
                 }
             }
         }
+    }
+
+    pub(crate) fn on_terminal_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.terminal_mouse_presses.remove(&event.button);
+        self.terminal_mouse_hover_cell = None;
+        if event.modifiers.shift {
+            return false;
+        }
+        let Some(tab_id) = self
+            .terminal_input_tab_at(event.position)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let Some((row, col, _)) = self.terminal_grid_hit(&tab_id, event.position, false) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if event.button == MouseButton::Left
+            && event.modifiers.number_of_modifiers() == 1
+            && event.modifiers.secondary()
+            && let Some((url, _)) = tab.url_at_cell(row, col)
+        {
+            let _ = open::that(url);
+        } else if event.button == MouseButton::Left
+            && event.modifiers.number_of_modifiers() == 0
+            && let Some(link) = tab.explicit_link_at_cell(row, col)
+        {
+            self.terminal_mouse_presses.insert(
+                event.button,
+                TerminalMousePress::Link {
+                    tab_id,
+                    link,
+                    origin: event.position,
+                },
+            );
+            // Keep normal selection available if this press turns into a drag.
+            self.begin_terminal_selection(event, cx);
+        } else if tab.mouse_tracking_enabled() && tab.display_offset() == 0 {
+            let Some(button) = terminal_mouse_button(event.button) else {
+                return false;
+            };
+            let cell = (row, col);
+            let report =
+                terminal_mouse_report(cell, *tab.term.mode(), button, false, event.modifiers);
+            if report.is_empty() {
+                return false;
+            }
+            tab.clear_click_cursor_prediction();
+            tab.send_backend(BackendCommand::Input(report));
+            self.terminal_mouse_presses.insert(
+                event.button,
+                TerminalMousePress::Application { tab_id, cell },
+            );
+        } else {
+            return false;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
     }
 
     pub(crate) fn begin_terminal_selection(
@@ -547,21 +671,10 @@ impl Ashell {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == active_id) else {
             return false;
         };
-        let mouse_tracking = tab.mouse_tracking_enabled();
-        if event.modifiers.secondary() {
-            if let Some((url, _)) = tab.url_at_cell(target_row, target_col) {
-                let _ = open::that(&url);
-                window.prevent_default();
-                cx.stop_propagation();
-                return true;
-            }
-            if !mouse_tracking {
-                return false;
-            }
-        } else if mouse_tracking {
+        if tab.mouse_tracking_enabled() || tab.display_offset() > 0 {
             return false;
         }
-        let click_state = if tab.is_alternate_screen_active() || mouse_tracking {
+        let click_state = if tab.is_alternate_screen_active() {
             None
         } else {
             tab.prompt_input_click_state((target_row, target_col))
@@ -608,11 +721,6 @@ impl Ashell {
                     (movement.bytes, Some(predicted_cursor))
                 }
             }
-        } else if mouse_tracking {
-            (
-                terminal_mouse_click((target_row, target_col), *tab.term.mode()),
-                None,
-            )
         } else if tab.is_alternate_screen_active() {
             let Some(cursor) = tab.cursor_state_for_click() else {
                 return false;
@@ -686,16 +794,18 @@ impl Ashell {
 
         // Track URL hover
         let link_modifier_pressed = event.modifiers.secondary();
-        let hit = self.terminal_grid_point_and_side(event.position);
-        let hovered_url = hit.and_then(|(row, col, _)| {
-            let tab = self.active_terminal_tab()?;
-            let (url, cells) = tab.url_at_cell(row, col)?;
-            Some(crate::app::HoveredUrl {
-                url,
-                cells,
-                tab_id: tab.id.clone(),
-            })
-        });
+        let hovered_url = self
+            .terminal_input_tab_at(event.position)
+            .and_then(|tab_id| {
+                let (row, col, _) = self.terminal_grid_hit(tab_id, event.position, false)?;
+                let tab = self.tabs.iter().find(|tab| tab.id == tab_id)?;
+                let (url, cells) = tab.url_at_cell(row, col)?;
+                Some(crate::app::HoveredUrl {
+                    url,
+                    cells,
+                    tab_id: tab.id.clone(),
+                })
+            });
 
         if self.hovered_url != hovered_url || self.link_modifier_pressed != link_modifier_pressed {
             self.hovered_url = hovered_url;
@@ -703,10 +813,18 @@ impl Ashell {
             cx.notify();
         }
 
+        if let Some(TerminalMousePress::Link { origin, .. }) =
+            self.terminal_mouse_presses.get(&MouseButton::Left)
+            && link_click_moved(*origin, event.position)
+        {
+            self.terminal_mouse_presses.remove(&MouseButton::Left);
+        }
+        self.report_terminal_mouse_move(event);
+
         if !self.terminal_selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let Some((row, col, side)) = hit else {
+        let Some((row, col, side)) = self.terminal_grid_point_and_side(event.position) else {
             return;
         };
         let Some(active_id) = self.active_tab.clone() else {
@@ -762,39 +880,205 @@ impl Ashell {
 
     pub(crate) fn on_terminal_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.finish_terminal_mouse_press(event, true, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(crate) fn on_terminal_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dragging_splitter.is_some() {
-            self.end_drag_split();
+        self.finish_terminal_mouse_press(event, false, cx);
+    }
+
+    fn finish_terminal_mouse_press(
+        &mut self,
+        event: &MouseUpEvent,
+        inside: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.button == MouseButton::Left {
+            if self.dragging_splitter.is_some() {
+                self.end_drag_split();
+            }
+            self.terminal_selecting = false;
+            cx.notify();
         }
-        self.terminal_selecting = false;
-        cx.notify();
+        match self.terminal_mouse_presses.remove(&event.button) {
+            Some(TerminalMousePress::Application { tab_id, cell }) => {
+                let hit = self.terminal_grid_hit(&tab_id, event.position, false);
+                if let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id && tab.mouse_tracking_enabled())
+                    && let Some(button) = terminal_mouse_button(event.button)
+                {
+                    let cell = hit.map_or(cell, |(row, col, _)| (row, col));
+                    let report = terminal_mouse_report(
+                        cell,
+                        *tab.term.mode(),
+                        button,
+                        true,
+                        event.modifiers,
+                    );
+                    if !report.is_empty() {
+                        tab.send_backend(BackendCommand::Input(report));
+                    }
+                }
+                true
+            }
+            Some(TerminalMousePress::Link {
+                tab_id,
+                link,
+                origin,
+            }) if inside => {
+                if link_click_moved(origin, event.position)
+                    || self.terminal_input_tab_at(event.position) != Some(tab_id.as_str())
+                {
+                    return false;
+                }
+                let Some((row, col, _)) = self.terminal_grid_hit(&tab_id, event.position, false)
+                else {
+                    return false;
+                };
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                    return false;
+                };
+                if tab.selection_text().is_none()
+                    && tab.explicit_link_at_cell(row, col).as_ref() == Some(&link)
+                {
+                    tab.clear_selection();
+                    let _ = open::that(link.uri());
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn report_terminal_mouse_move(&mut self, event: &MouseMoveEvent) {
+        if event.modifiers.shift || self.terminal_selecting {
+            self.terminal_mouse_hover_cell = None;
+            return;
+        }
+        let position = event.position;
+        let Some(tab_id) = self.terminal_input_tab_at(position) else {
+            self.terminal_mouse_hover_cell = None;
+            return;
+        };
+        let (button, previous) = if let Some(button) = event.pressed_button {
+            let Some(TerminalMousePress::Application {
+                tab_id: pressed_tab,
+                cell,
+            }) = self.terminal_mouse_presses.get(&button)
+            else {
+                self.terminal_mouse_hover_cell = None;
+                return;
+            };
+            if pressed_tab != tab_id {
+                self.terminal_mouse_hover_cell = None;
+                return;
+            }
+            (terminal_mouse_button(button).unwrap_or(3), Some(*cell))
+        } else {
+            (3, last_hover_cell(&self.terminal_mouse_hover_cell, tab_id))
+        };
+        let Some((row, col, _)) = self.terminal_grid_hit(tab_id, position, false) else {
+            if event.pressed_button.is_none() {
+                self.terminal_mouse_hover_cell = None;
+            }
+            return;
+        };
+        let cell = (row, col);
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            self.terminal_mouse_hover_cell = None;
+            return;
+        };
+        let mode = *tab.term.mode();
+        let tracking_active = mode.contains(TermMode::MOUSE_MOTION)
+            || (event.pressed_button.is_some() && mode.contains(TermMode::MOUSE_DRAG));
+        if tab.display_offset() != 0 || !tracking_active {
+            if event.pressed_button.is_none() {
+                self.terminal_mouse_hover_cell = None;
+            }
+            return;
+        }
+        if previous == Some(cell) {
+            return;
+        }
+        let report = terminal_mouse_report(cell, mode, button + 32, false, event.modifiers);
+        if !report.is_empty() {
+            tab.send_backend(BackendCommand::Input(report));
+        }
+        if let Some(button) = event.pressed_button {
+            self.terminal_mouse_hover_cell = None;
+            if let Some(TerminalMousePress::Application { cell: previous, .. }) =
+                self.terminal_mouse_presses.get_mut(&button)
+            {
+                *previous = cell;
+            }
+        } else {
+            let tab_id = tab_id.to_owned();
+            update_hover_cell(&mut self.terminal_mouse_hover_cell, &tab_id, cell);
+        }
+    }
+
+    pub(crate) fn terminal_input_tab_at(&self, position: Point<Pixels>) -> Option<&str> {
+        if self.search_active
+            && self
+                .search_bar_bounds
+                .is_some_and(|bounds| bounds.contains(&position))
+        {
+            return None;
+        }
+        self.terminal_bounds.iter().find_map(|(id, bounds)| {
+            (bounds.contains(&position) && self.pane_root.contains(id)).then_some(id.as_str())
+        })
     }
 
     pub(crate) fn terminal_grid_point_and_side(
         &self,
         position: Point<Pixels>,
     ) -> Option<(usize, usize, Side)> {
-        let active_id = self.active_tab.as_ref()?;
-        let bounds = self.terminal_bounds.get(active_id)?;
+        self.terminal_grid_hit(self.active_tab.as_deref()?, position, true)
+    }
+
+    fn terminal_grid_hit(
+        &self,
+        tab_id: &str,
+        position: Point<Pixels>,
+        clamp_to_grid: bool,
+    ) -> Option<(usize, usize, Side)> {
+        let bounds = self.terminal_bounds.get(tab_id)?;
         if !bounds.contains(&position) {
-            // Try other pane bounds
-            for b in self.terminal_bounds.values() {
-                if b.contains(&position) {
-                    // Found a different pane - focus it
-                    // (this path is for click-to-focus; handled via focus_terminal)
-                    return None;
-                }
-            }
             return None;
         }
         let local_x = (position.x - bounds.origin.x).max(px(0.));
         let local_y = (position.y - bounds.origin.y).max(px(0.));
         let cell_width = px(self.terminal_cell_width());
         let line_height = px(self.terminal_line_height());
-        let tab = self.active_terminal_tab()?;
+        let tab = self.tabs.iter().find(|tab| tab.id == tab_id)?;
+        let grid_height = line_height
+            * (bounds.size.height.as_f32() / line_height.as_f32())
+                .floor()
+                .max(1.0);
+        let y_offset = ((bounds.size.height - grid_height) / 2.).max(px(0.));
+        if !clamp_to_grid
+            && (local_x >= cell_width * f32::from(tab.cols)
+                || local_y < y_offset
+                || local_y >= y_offset + line_height * f32::from(tab.rows))
+        {
+            return None;
+        }
         let max_col = usize::from(tab.cols).saturating_sub(1);
         let col = ((local_x / cell_width).floor() as usize).min(max_col);
         let row = terminal_grid_row(
@@ -836,12 +1120,15 @@ impl Ashell {
             return;
         }
 
-        let Some(active_id) = self.active_tab.clone() else {
+        let Some(active_id) = self
+            .terminal_input_tab_at(event.position)
+            .map(str::to_owned)
+        else {
             return;
         };
 
         // Get coordinates before mutably borrowing tabs
-        let grid_point = self.terminal_grid_point_and_side(event.position);
+        let grid_point = self.terminal_grid_hit(&active_id, event.position, false);
 
         let line_height = self.terminal_line_height();
 
@@ -861,47 +1148,26 @@ impl Ashell {
             }
 
             tab.clear_click_cursor_prediction();
-            let mode = tab.term.mode();
+            let mode = *tab.term.mode();
+            let report_to_app = !event.modifiers.shift && tab.display_offset() == 0;
 
-            let is_mouse_tracking = mode.intersects(
-                alacritty_terminal::term::TermMode::MOUSE_REPORT_CLICK
-                    | alacritty_terminal::term::TermMode::MOUSE_MOTION
-                    | alacritty_terminal::term::TermMode::MOUSE_DRAG,
-            );
-
-            let is_alternate_scroll = mode.contains(
-                alacritty_terminal::term::TermMode::ALT_SCREEN
-                    | alacritty_terminal::term::TermMode::ALTERNATE_SCROLL,
-            );
-
-            if is_mouse_tracking {
+            if report_to_app && tab.mouse_tracking_enabled() {
                 if let Some((row, col, _)) = grid_point {
-                    let sgr = mode.contains(alacritty_terminal::term::TermMode::SGR_MOUSE);
                     let button = if delta_lines > 0 { 64 } else { 65 };
-                    let times = delta_lines.abs();
-                    let mut bytes = Vec::new();
-                    for _ in 0..times {
-                        if sgr {
-                            bytes.extend_from_slice(
-                                format!("\x1b[<{};{};{}M", button, col + 1, row + 1).as_bytes(),
-                            );
-                        } else {
-                            if col < 223 && row < 223 {
-                                bytes.extend_from_slice(b"\x1b[M");
-                                bytes.push(button as u8 + 32);
-                                bytes.push(col as u8 + 33);
-                                bytes.push(row as u8 + 33);
-                            }
-                        }
-                    }
-                    if !bytes.is_empty() {
-                        tab.send_backend(crate::terminal::BackendCommand::Input(bytes));
+                    let report =
+                        terminal_mouse_report((row, col), mode, button, false, event.modifiers);
+                    if !report.is_empty() {
+                        tab.send_backend(BackendCommand::Input(
+                            report.repeat(delta_lines.unsigned_abs() as usize),
+                        ));
                     }
                 }
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
-            } else if is_alternate_scroll {
+            } else if report_to_app
+                && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            {
                 let times = delta_lines.abs();
                 let code = if delta_lines > 0 { b'A' } else { b'B' };
                 let mut bytes = Vec::with_capacity((times * 3) as usize);
@@ -1244,14 +1510,32 @@ fn sgr_prompt_click(
     format!("\x1b[<0;{};{}M", target.1 + 1, row).into_bytes()
 }
 
-fn terminal_mouse_click(target: (usize, usize), mode: TermMode) -> Vec<u8> {
+fn terminal_mouse_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+fn terminal_mouse_report(
+    target: (usize, usize),
+    mode: TermMode,
+    button: u8,
+    release: bool,
+    modifiers: Modifiers,
+) -> Vec<u8> {
+    let modifier_bits = 4 * u8::from(modifiers.shift)
+        + 8 * u8::from(modifiers.alt)
+        + 16 * u8::from(modifiers.control);
     if mode.contains(TermMode::SGR_MOUSE) {
         return format!(
-            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            "\x1b[<{};{};{}{}",
+            button + modifier_bits,
             target.1 + 1,
             target.0 + 1,
-            target.1 + 1,
-            target.0 + 1
+            if release { 'm' } else { 'M' },
         )
         .into_bytes();
     }
@@ -1261,13 +1545,11 @@ fn terminal_mouse_click(target: (usize, usize), mode: TermMode) -> Vec<u8> {
     if target.0 >= max_point || target.1 >= max_point {
         return Vec::new();
     }
-    let mut bytes = Vec::with_capacity(12);
-    for button in [0u8, 3u8] {
-        bytes.extend_from_slice(b"\x1b[M");
-        bytes.push(32 + button);
-        append_mouse_coordinate(&mut bytes, target.1, utf8);
-        append_mouse_coordinate(&mut bytes, target.0, utf8);
-    }
+    let mut bytes = Vec::with_capacity(8);
+    bytes.extend_from_slice(b"\x1b[M");
+    bytes.push(32 + modifier_bits + if release { 3 } else { button });
+    append_mouse_coordinate(&mut bytes, target.1, utf8);
+    append_mouse_coordinate(&mut bytes, target.0, utf8);
     bytes
 }
 
@@ -1372,7 +1654,7 @@ mod tests {
     use super::{
         alternate_screen_cursor_move, command_history_text, prompt_click_is_valid,
         prompt_cursor_move, sgr_prompt_click, terminal_command_text, terminal_grid_row,
-        terminal_mouse_click,
+        terminal_mouse_report, update_hover_cell,
     };
     use crate::terminal::{CursorState, PromptClickMode, RenderCell, RenderSnapshot};
 
@@ -1568,14 +1850,57 @@ mod tests {
 
     #[test]
     fn encodes_plain_terminal_mouse_clicks_for_full_screen_apps() {
+        let modifiers = gpui::Modifiers::default();
         assert_eq!(
-            terminal_mouse_click((4, 7), TermMode::SGR_MOUSE),
-            b"\x1b[<0;8;5M\x1b[<0;8;5m".to_vec()
+            terminal_mouse_report((4, 7), TermMode::SGR_MOUSE, 0, false, modifiers),
+            b"\x1b[<0;8;5M"
         );
         assert_eq!(
-            terminal_mouse_click((2, 3), TermMode::NONE),
-            vec![0x1b, b'[', b'M', 32, 36, 35, 0x1b, b'[', b'M', 35, 36, 35]
+            terminal_mouse_report((4, 7), TermMode::SGR_MOUSE, 0, true, modifiers),
+            b"\x1b[<0;8;5m"
         );
+        assert_eq!(
+            terminal_mouse_report((2, 3), TermMode::NONE, 0, false, modifiers),
+            b"\x1b[M $\x23"
+        );
+        assert_eq!(
+            terminal_mouse_report((2, 3), TermMode::NONE, 0, true, modifiers),
+            b"\x1b[M#$\x23"
+        );
+    }
+
+    #[test]
+    fn encodes_modifiers_in_terminal_mouse_report() {
+        let mut modifiers = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            terminal_mouse_report((0, 0), TermMode::SGR_MOUSE, 0, false, modifiers),
+            b"\x1b[<4;1;1M"
+        );
+        modifiers.alt = true;
+        assert_eq!(
+            terminal_mouse_report((0, 0), TermMode::SGR_MOUSE, 0, false, modifiers),
+            b"\x1b[<12;1;1M"
+        );
+        modifiers.control = true;
+        assert_eq!(
+            terminal_mouse_report((0, 0), TermMode::SGR_MOUSE, 0, false, modifiers),
+            b"\x1b[<28;1;1M"
+        );
+    }
+
+    #[test]
+    fn deduplicates_terminal_mouse_hover_cells_per_tab() {
+        let mut last_hover = None;
+        assert!(update_hover_cell(&mut last_hover, "tab-1", (2, 4)));
+        assert!(!update_hover_cell(&mut last_hover, "tab-1", (2, 4)));
+        assert!(update_hover_cell(&mut last_hover, "tab-1", (2, 5)));
+        assert!(update_hover_cell(&mut last_hover, "tab-2", (2, 5)));
+        assert!(!update_hover_cell(&mut last_hover, "tab-2", (2, 5)));
+        last_hover = None;
+        assert!(update_hover_cell(&mut last_hover, "tab-2", (2, 5)));
     }
 
     #[test]

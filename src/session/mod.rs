@@ -1829,6 +1829,16 @@ impl Ashell {
     }
 
     pub(crate) fn handle_tab_close(&mut self, id: String) {
+        self.terminal_mouse_presses
+            .retain(|_, press| press.tab_id() != id);
+        if self
+            .terminal_mouse_hover_cell
+            .as_ref()
+            .is_some_and(|(tab_id, _)| tab_id == &id)
+        {
+            self.terminal_mouse_hover_cell = None;
+        }
+        self.terminal_bounds.remove(&id);
         let previous_active_tab = self.active_tab.clone();
         if self
             .connection_progress
@@ -2009,15 +2019,10 @@ impl Ashell {
         }
         self.focus_handle.focus(window, cx);
         // Check if click is in a different pane and focus it
-        let click_pos = event.position;
         let current_active = self.active_tab.clone();
-        let clicked_tab_id = self.terminal_bounds.iter().find_map(|(id, bounds)| {
-            if bounds.contains(&click_pos) {
-                Some(id.clone())
-            } else {
-                None
-            }
-        });
+        let clicked_tab_id = self
+            .terminal_input_tab_at(event.position)
+            .map(str::to_owned);
         if let Some(tab_id) = clicked_tab_id {
             if current_active.as_deref() != Some(tab_id.as_str()) {
                 self.focus_pane_with_id(tab_id.clone());
@@ -2025,8 +2030,11 @@ impl Ashell {
             }
         }
         if event.button == MouseButton::Left {
+            if self.on_terminal_mouse_down(event, window, cx) {
+                return;
+            }
             if event.modifiers.number_of_modifiers() == 1
-                && (event.modifiers.secondary() || event.modifiers.alt)
+                && event.modifiers.alt
                 && self.handle_modified_terminal_click(event, window, cx)
             {
                 return;
