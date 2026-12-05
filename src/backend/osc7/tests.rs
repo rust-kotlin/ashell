@@ -38,7 +38,9 @@ precmd_functions=(user_prompt)
         let launch = osc7_login_command()
             .replace("/etc/profile", "\"$ASHELL_TEST_PROFILE\"")
             .replace("\"$SHELL\" -il", "\"$SHELL\" -dil");
-        let mut child = Command::new("/bin/sh")
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("/bin/sh");
+        command
             .args(["-c", &launch])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -52,9 +54,18 @@ precmd_functions=(user_prompt)
             .current_dir(&home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        // Detach from any controlling terminal so interactive zsh reads from
+        // piped stdin instead of opening /dev/tty with ZLE and blocking.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(
             b"cd \"$TEST_DIRECTORY\"; false\nfalse\nprintf '<rc=%s login=%s>' \"$?\" \"$ASHELL_TEST_LOGIN\"\ncd /\nexit 0\n",
         ).unwrap();
