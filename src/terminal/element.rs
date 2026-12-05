@@ -3,15 +3,16 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor},
 };
 use gpui::{
-    App, Bounds, Element, ElementId, Entity, FocusHandle, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InputHandler, IntoElement, LayoutId, Pixels, Point, Rgba, SharedString,
-    StrikethroughStyle, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, fill, point,
-    px, relative, rgb,
+    App, Bounds, ContentMask, Corners, Element, ElementId, Entity, FocusHandle, Font, FontStyle,
+    FontWeight, GlobalElementId, Hsla, InputHandler, IntoElement, LayoutId, Pixels, Point, Rgba,
+    SharedString, StrikethroughStyle, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window,
+    fill, point, px, relative, rgb,
 };
 use gpui_component::ActiveTheme as _;
 
 use crate::Ashell;
 use crate::terminal::custom_blocks::{is_custom_block_supported, paint_custom_block};
+use crate::terminal::graphics::ImagePlacement;
 use crate::terminal::highlight::HighlightStyle;
 use crate::terminal::{RenderSnapshot, ViewportSelection};
 
@@ -19,6 +20,42 @@ use crate::terminal::{RenderSnapshot, ViewportSelection};
 struct TerminalMetrics {
     cell_width: Pixels,
     line_height: Pixels,
+}
+
+fn paint_images(
+    images: &[ImagePlacement],
+    grid: Bounds<Pixels>,
+    metrics: TerminalMetrics,
+    below_text: bool,
+    window: &mut Window,
+) {
+    if images.is_empty() {
+        return;
+    }
+    window.with_content_mask(Some(ContentMask { bounds: grid }), |window| {
+        for placement in images
+            .iter()
+            .filter(|placement| (placement.z < 0) == below_text)
+        {
+            let image_bounds = Bounds::new(
+                point(
+                    grid.origin.x + metrics.cell_width * placement.col as f32,
+                    grid.origin.y + metrics.line_height * placement.row as f32,
+                ),
+                gpui::size(
+                    metrics.cell_width * f32::from(placement.cols),
+                    metrics.line_height * f32::from(placement.rows),
+                ),
+            );
+            let _ = window.paint_image(
+                image_bounds,
+                Corners::default(),
+                placement.image.clone(),
+                0,
+                false,
+            );
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -707,10 +744,26 @@ impl Element for TerminalElement {
             prepaint.bounds.origin.x,
             prepaint.bounds.origin.y + y_offset,
         );
+        let image_bounds = Bounds::new(
+            draw_origin,
+            gpui::size(
+                (prepaint.metrics.cell_width * self.snapshot.cols as f32)
+                    .min(prepaint.bounds.size.width),
+                (prepaint.metrics.line_height * self.snapshot.rows as f32).min(grid_height),
+            ),
+        );
 
         for rect in &prepaint.rects {
             rect.paint(draw_origin, prepaint.metrics, window);
         }
+
+        paint_images(
+            &self.snapshot.images,
+            image_bounds,
+            prepaint.metrics,
+            true,
+            window,
+        );
 
         for run in &prepaint.runs {
             run.paint(draw_origin, prepaint.metrics, window, cx);
@@ -735,6 +788,14 @@ impl Element for TerminalElement {
                 block.color,
             );
         }
+
+        paint_images(
+            &self.snapshot.images,
+            image_bounds,
+            prepaint.metrics,
+            false,
+            window,
+        );
 
         window.handle_input(
             &self.focus_handle,

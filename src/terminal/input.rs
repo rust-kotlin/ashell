@@ -1681,6 +1681,7 @@ mod tests {
             rows: rows.len(),
             cols,
             highlights: Default::default(),
+            images: Vec::new(),
         }
     }
 

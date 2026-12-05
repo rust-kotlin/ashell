@@ -1,6 +1,7 @@
 pub mod custom_blocks;
 mod directory;
 pub mod element;
+mod graphics;
 pub mod highlight;
 pub mod input;
 
@@ -114,6 +115,11 @@ enum OscTerminalState {
     PayloadEscape,
     Ignore,
     IgnoreEscape,
+    ApcStart,
+    Graphics,
+    GraphicsEscape,
+    IgnoreString,
+    IgnoreStringEscape,
     Csi,
 }
 
@@ -130,6 +136,7 @@ enum OscTerminalEvent {
     CommandStarted,
     CommandFinished,
     Pointer(bool),
+    KittyGraphics(Vec<u8>),
     ResetExtensions,
     AlternateScreen,
 }
@@ -281,7 +288,7 @@ impl OscTerminalParser {
                     }
                 }
                 OscTerminalState::Escape => {
-                    if byte != b']' && byte != 0x1b {
+                    if !matches!(byte, b']' | b'_' | 0x1b) {
                         has_terminal_output = true;
                     }
                     self.state = match byte {
@@ -290,6 +297,8 @@ impl OscTerminalParser {
                             self.payload.clear();
                             OscTerminalState::Command
                         }
+                        b'_' => OscTerminalState::ApcStart,
+                        b'P' | b'X' | b'^' => OscTerminalState::IgnoreString,
                         b'[' => {
                             self.command.clear();
                             OscTerminalState::Csi
@@ -369,6 +378,50 @@ impl OscTerminalParser {
                         _ => OscTerminalState::Ignore,
                     };
                 }
+                OscTerminalState::ApcStart => match byte {
+                    b'G' => {
+                        self.payload.clear();
+                        self.state = OscTerminalState::Graphics;
+                    }
+                    0x1b => self.state = OscTerminalState::IgnoreStringEscape,
+                    0x18 | 0x1a => self.reset(),
+                    _ => self.state = OscTerminalState::IgnoreString,
+                },
+                OscTerminalState::Graphics => match byte {
+                    0x1b => self.state = OscTerminalState::GraphicsEscape,
+                    0x18 | 0x1a => self.reset(),
+                    _ if self.payload.len() < graphics::MAX_APC_BYTES => self.payload.push(byte),
+                    _ => {
+                        self.payload.clear();
+                        self.state = OscTerminalState::IgnoreString;
+                    }
+                },
+                OscTerminalState::GraphicsEscape => {
+                    if byte == b'\\' {
+                        events.push((
+                            index + 1,
+                            OscTerminalEvent::KittyGraphics(std::mem::take(&mut self.payload)),
+                        ));
+                        self.reset();
+                    } else {
+                        self.payload.clear();
+                        self.state = if byte == 0x1b {
+                            OscTerminalState::IgnoreStringEscape
+                        } else {
+                            OscTerminalState::IgnoreString
+                        };
+                    }
+                }
+                OscTerminalState::IgnoreString => match byte {
+                    0x1b => self.state = OscTerminalState::IgnoreStringEscape,
+                    0x18 | 0x1a => self.reset(),
+                    _ => {}
+                },
+                OscTerminalState::IgnoreStringEscape => match byte {
+                    b'\\' | 0x18 | 0x1a => self.reset(),
+                    0x1b => {}
+                    _ => self.state = OscTerminalState::IgnoreString,
+                },
                 OscTerminalState::Csi => match byte {
                     0x1b => self.state = OscTerminalState::Escape,
                     b'?' | b'0'..=b'9' | b';' if self.command.len() < 64 => self.command.push(byte),
@@ -955,6 +1008,7 @@ pub struct TerminalTab {
     text_encoding: TextEncoding,
     output_decoder: StreamingDecoder,
     osc_terminal_parser: OscTerminalParser,
+    graphics: graphics::Graphics,
     pointer: [bool; 2],
     output_activity_until: Option<Instant>,
     processor: Processor,
@@ -1029,6 +1083,7 @@ pub struct RenderSnapshot {
     pub rows: usize,
     pub cols: usize,
     pub highlights: std::collections::HashMap<(i32, i32), self::highlight::HighlightStyle>,
+    images: Vec<graphics::ImagePlacement>,
 }
 
 #[derive(Clone, Copy)]
@@ -1509,6 +1564,55 @@ mod terminal_tab_backend_tests {
         assert!(tab.pointer_on_link());
         tab.feed(b"\x1b[?1049l\x1b[?1049h");
         assert!(!tab.pointer_on_link());
+    }
+
+    #[test]
+    fn renders_and_clears_chunked_preview_at_the_latest_cursor_position() {
+        use base64::Engine as _;
+
+        let (mut tab, _) = pending_tab();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 64, 0, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let (first, second) = data.split_at(16);
+
+        // Move to the image bounds inside a synchronized frame and set C=1.
+        tab.feed(b"\x1b[?1049h\x1b[?2026h\x1b[3;5H\x1b_");
+        tab.feed(format!("Ga=T,f=100,t=d,q=2,C=1,z=1,i=1,p=1,c=9,r=4,m=1;{first}\x1b").as_bytes());
+        tab.feed(b"\\");
+        assert!(tab.render_snapshot(false).images.is_empty());
+        tab.feed(format!("\x1b_Gq=2,m=0;{second}\x1b\\\x1b[6;7H\x1b[?2026l").as_bytes());
+
+        let snapshot = tab.render_snapshot(false);
+        let [placement] = snapshot.images.as_slice() else {
+            panic!("expected one preview placement");
+        };
+        assert_eq!((placement.row, placement.col), (2, 4));
+        assert_eq!((placement.cols, placement.rows, placement.z), (9, 4, 1));
+        assert_eq!(
+            &placement.image.as_bytes(0).unwrap()[..4],
+            &[0, 64, 255, 255]
+        );
+        assert_eq!(
+            tab.cursor_state().map(|cursor| (cursor.row, cursor.col)),
+            Some((5, 6))
+        );
+
+        tab.feed(b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\");
+        assert!(tab.render_snapshot(false).images.is_empty());
+
+        tab.feed(b"\x1b_Ga=p,i=1,p=2,r=2,c=3,z=1,C=1,q=2\x1b\\");
+        assert_eq!(tab.render_snapshot(false).images.len(), 1);
+        tab.feed(b"\x1b[?1049l");
+        assert!(tab.render_snapshot(false).images.is_empty());
+        tab.feed(b"\x1b[?1049h");
+        assert!(tab.render_snapshot(false).images.is_empty());
     }
 
     #[test]
@@ -2240,6 +2344,7 @@ impl TerminalTab {
             text_encoding: TextEncoding::Utf8,
             output_decoder: StreamingDecoder::new(TextEncoding::Utf8),
             osc_terminal_parser: OscTerminalParser::default(),
+            graphics: graphics::Graphics::default(),
             pointer: [false; 2],
             output_activity_until: None,
             processor: Processor::new(),
@@ -2287,7 +2392,8 @@ impl TerminalTab {
     fn advance_terminal_bytes(&mut self, bytes: &[u8], event: &OscTerminalEvent) {
         let needs_current_screen = matches!(
             event,
-            OscTerminalEvent::Pointer(_)
+            OscTerminalEvent::KittyGraphics(_)
+                | OscTerminalEvent::Pointer(_)
                 | OscTerminalEvent::ResetExtensions
                 | OscTerminalEvent::AlternateScreen
         );
@@ -2298,9 +2404,12 @@ impl TerminalTab {
         let was_alternate = self.is_alternate_screen_active();
         self.processor.advance(&mut self.term, bytes);
         if needs_current_screen && self.processor.sync_timeout().sync_timeout().is_some() {
+            // Graphics placement uses the cursor after preceding output, including
+            // cursor moves buffered by a synchronized update.
             self.processor.stop_sync(&mut self.term);
         }
         if was_alternate && !self.is_alternate_screen_active() {
+            self.graphics.leave_alternate_screen();
             self.pointer[1] = false;
         }
     }
@@ -2378,7 +2487,19 @@ impl TerminalTab {
             OscTerminalEvent::Pointer(pointer) => {
                 self.pointer[usize::from(self.is_alternate_screen_active())] = pointer;
             }
+            OscTerminalEvent::KittyGraphics(command) => {
+                let cursor = self.term.grid().cursor.point;
+                let alternate_screen = self.is_alternate_screen_active();
+                if let Some(reply) = self.graphics.advance(
+                    &command,
+                    (cursor.line.0 as usize, cursor.column.0),
+                    alternate_screen,
+                ) {
+                    self.send_backend(BackendCommand::Input(reply.into_bytes()));
+                }
+            }
             OscTerminalEvent::ResetExtensions => {
+                self.graphics.clear();
                 self.pointer = [false; 2];
             }
             OscTerminalEvent::AlternateScreen => {}
@@ -2434,8 +2555,13 @@ impl TerminalTab {
         self.prompt_input = None;
         self.clear_click_cursor_prediction();
         self.osc_terminal_parser = OscTerminalParser::default();
+        self.graphics.clear();
         self.pointer = [false; 2];
         changed
+    }
+
+    pub(crate) fn release_retired_images(&mut self, cx: &mut gpui::App) {
+        self.graphics.release_retired(cx);
     }
 
     pub(crate) fn report_focus(&self, focused: bool) {
@@ -2507,6 +2633,7 @@ impl TerminalTab {
     pub fn advance_backend_events(&mut self) -> GuardedBackendEventSender {
         self.remote_directories = Default::default();
         self.osc_terminal_parser = OscTerminalParser::default();
+        self.graphics.clear();
         self.pointer = [false; 2];
         let next = self.backend_events.next_generation();
         self.backend_events = next.clone();
@@ -2764,6 +2891,11 @@ impl TerminalTab {
             rows: self.rows as usize,
             cols: self.cols as usize,
             highlights,
+            images: if display_offset == 0 {
+                self.graphics.visible(self.is_alternate_screen_active())
+            } else {
+                Vec::new()
+            },
         }
     }
 

@@ -1400,7 +1400,11 @@ impl Ashell {
                         .tabs
                         .iter_mut()
                         .find(|tab| tab.id == tab_id)
-                        .map(|tab| tab.feed(&bytes))
+                        .map(|tab| {
+                            let notifications = tab.feed(&bytes);
+                            tab.release_retired_images(cx);
+                            notifications
+                        })
                         .unwrap_or_default();
                     for notification in notifications {
                         self.handle_terminal_notification(&tab_id, notification);
@@ -1612,12 +1616,13 @@ impl Ashell {
                     let is_graceful_exit =
                         reason == "local shell closed" || reason == "ssh session closed";
                     if is_graceful_exit {
-                        self.handle_tab_close(tab_id.clone());
+                        self.handle_tab_close(tab_id.clone(), cx);
                         self.status = reason.into();
                         continue;
                     }
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.clear_terminal_activity();
+                        tab.release_retired_images(cx);
                         tab.connected = false;
                         tab.status = reason.clone();
                         tab.disconnected_reason = Some(reason.clone());
@@ -2095,7 +2100,7 @@ impl Ashell {
         if let Some(progress) = &self.connection_progress {
             let tab_id = progress.tab_id.clone();
             self.connection_progress = None;
-            self.handle_tab_close(tab_id);
+            self.handle_tab_close(tab_id, cx);
         }
         cx.notify();
     }

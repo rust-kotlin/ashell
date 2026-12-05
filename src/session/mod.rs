@@ -1824,11 +1824,11 @@ impl Ashell {
     }
 
     pub(crate) fn close_tab(&mut self, id: String, cx: &mut Context<Self>) {
-        self.handle_tab_close(id);
+        self.handle_tab_close(id, cx);
         cx.notify();
     }
 
-    pub(crate) fn handle_tab_close(&mut self, id: String) {
+    pub(crate) fn handle_tab_close(&mut self, id: String, cx: &mut Context<Self>) {
         self.terminal_mouse_presses
             .retain(|_, press| press.tab_id() != id);
         if self
@@ -1858,8 +1858,10 @@ impl Ashell {
                 id
             );
             if let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) {
-                self.tabs[ix].send_backend(BackendCommand::Close);
-                self.tabs.remove(ix);
+                let mut tab = self.tabs.remove(ix);
+                tab.send_backend(BackendCommand::Close);
+                tab.clear_terminal_activity();
+                tab.release_retired_images(cx);
             }
             self.save_tabs_state_background();
             return;
@@ -1914,8 +1916,10 @@ impl Ashell {
                 .collect();
             for tab_id in &tab_ids {
                 if let Some(ix) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
-                    let tab = self.tabs.remove(ix);
+                    let mut tab = self.tabs.remove(ix);
                     tab.send_backend(BackendCommand::Close);
+                    tab.clear_terminal_activity();
+                    tab.release_retired_images(cx);
                 }
             }
             if let Some(handle) = self.sftp_handles.remove(&group.id) {
@@ -1926,8 +1930,10 @@ impl Ashell {
         } else {
             // Just remove this tab from the group
             if let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) {
-                let tab = self.tabs.remove(ix);
+                let mut tab = self.tabs.remove(ix);
                 tab.send_backend(BackendCommand::Close);
+                tab.clear_terminal_activity();
+                tab.release_retired_images(cx);
             }
             if let Some(g) = self
                 .tab_groups
@@ -1946,7 +1952,10 @@ impl Ashell {
             self.active_tab = None;
             self.active_group = None;
             self.tab_groups.clear();
-            self.tabs.clear();
+            for mut tab in self.tabs.drain(..) {
+                tab.clear_terminal_activity();
+                tab.release_retired_images(cx);
+            }
             self.system_tab_id = None;
             self.reset_system_monitor_state();
             self.show_command_history = false;

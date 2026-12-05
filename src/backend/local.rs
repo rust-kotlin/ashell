@@ -532,6 +532,9 @@ pub fn spawn_local_terminal_at(
         std::env::var("COLORTERM").unwrap_or_else(|_| "truecolor".into()),
     );
     cmd.env("TERM_PROGRAM", "ashell");
+    if !cfg!(windows) {
+        cmd.env("ASHELL_KITTY_GRAPHICS", "1");
+    }
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);
     }
