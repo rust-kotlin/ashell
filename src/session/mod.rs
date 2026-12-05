@@ -1,4 +1,5 @@
 pub mod config;
+pub mod known_hosts;
 pub mod ssh_config;
 pub mod ssh_keys;
 
@@ -1353,9 +1354,9 @@ impl Ashell {
             self.runtime.handle(),
             id.clone(),
             session.clone(),
-            DEFAULT_COLS,
-            DEFAULT_ROWS,
+            (DEFAULT_COLS, DEFAULT_ROWS),
             self.config.cache.ssh_report_directory,
+            self.host_key_verifier.clone(),
             backend_events.clone(),
         );
         self.tabs.push(TerminalTab::new_ssh(
@@ -1398,6 +1399,7 @@ impl Ashell {
             self.runtime.handle(),
             id.clone(),
             session,
+            self.host_key_verifier.clone(),
             self.events_tx.clone(),
         );
         self.sftp_handles.insert(group_id.clone(), sftp_handle);
@@ -1702,9 +1704,9 @@ impl Ashell {
                         self.runtime.handle(),
                         tab_id.to_string(),
                         session.clone(),
-                        cols,
-                        rows,
+                        (cols, rows),
                         self.config.cache.ssh_report_directory,
+                        self.host_key_verifier.clone(),
                         backend_events.clone(),
                     );
                     self.tabs[ix].set_backend(backend);
@@ -1829,6 +1831,7 @@ impl Ashell {
     }
 
     pub(crate) fn handle_tab_close(&mut self, id: String, cx: &mut Context<Self>) {
+        self.dismiss_host_key_prompts_for_tab(&id);
         self.terminal_mouse_presses
             .retain(|_, press| press.tab_id() != id);
         if self
@@ -2182,9 +2185,9 @@ impl Ashell {
                     self.runtime.handle(),
                     new_id.clone(),
                     session.clone(),
-                    DEFAULT_COLS,
-                    DEFAULT_ROWS,
+                    (DEFAULT_COLS, DEFAULT_ROWS),
                     self.config.cache.ssh_report_directory,
+                    self.host_key_verifier.clone(),
                     backend_events.clone(),
                 );
                 TerminalTab::new_ssh(new_id.clone(), &session, backend, backend_events.clone())
@@ -2606,6 +2609,7 @@ impl Ashell {
                 self.runtime.handle(),
                 tab_id,
                 session,
+                self.host_key_verifier.clone(),
                 self.events_tx.clone(),
             );
             self.sftp_handles.insert(group_id, handle);

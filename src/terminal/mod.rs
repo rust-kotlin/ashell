@@ -817,6 +817,7 @@ pub enum BackendEvent {
         tab_id: String,
         text: String,
     },
+    VerifyHostKey(crate::session::known_hosts::HostKeyVerificationRequest),
     Connected {
         tab_id: String,
     },
@@ -937,6 +938,10 @@ impl GuardedBackendEventSender {
             current_generation: Arc::new(AtomicU32::new(0)),
             generation: 0,
         }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.current_generation.load(Ordering::Acquire) == self.generation
     }
 
     pub fn send(&self, event: BackendEvent) -> Result<(), Box<SendError<BackendEvent>>> {

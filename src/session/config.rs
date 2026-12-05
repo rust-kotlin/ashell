@@ -1578,6 +1578,38 @@ pub(crate) fn ssh_client_config() -> russh::client::Config {
     config
 }
 
+pub(crate) fn ssh_client_config_for_host(
+    preferred_known_algorithms: &[ssh_key::Algorithm],
+) -> russh::client::Config {
+    let mut config = ssh_client_config();
+    if !preferred_known_algorithms.is_empty() {
+        let current = config.preferred.key.to_vec();
+        let mut ordered = Vec::with_capacity(current.len());
+        for algo in &current {
+            if preferred_known_algorithms
+                .iter()
+                .any(|known| host_key_algorithm_matches(algo, known))
+            {
+                ordered.push(algo.clone());
+            }
+        }
+        for algo in current {
+            if !ordered.contains(&algo) {
+                ordered.push(algo);
+            }
+        }
+        config.preferred.key = std::borrow::Cow::Owned(ordered);
+    }
+    config
+}
+
+fn host_key_algorithm_matches(candidate: &ssh_key::Algorithm, known: &ssh_key::Algorithm) -> bool {
+    match (candidate, known) {
+        (ssh_key::Algorithm::Rsa { .. }, ssh_key::Algorithm::Rsa { .. }) => true,
+        _ => candidate == known,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EnvProxy {
     pub proxy_type: String,
@@ -1979,6 +2011,24 @@ mod tests {
 
         assert_eq!(kex.last(), Some(&russh::kex::DH_G14_SHA1));
         assert_eq!(kex.first(), Some(&russh::kex::CURVE25519));
+    }
+
+    #[test]
+    fn host_ssh_config_prioritizes_recorded_key_algorithms() {
+        let rsa_config =
+            super::ssh_client_config_for_host(&[ssh_key::Algorithm::Rsa { hash: None }]);
+        assert!(matches!(
+            rsa_config.preferred.key.first(),
+            Some(ssh_key::Algorithm::Rsa {
+                hash: Some(ssh_key::HashAlg::Sha512)
+            })
+        ));
+        assert!(
+            rsa_config
+                .preferred
+                .key
+                .contains(&ssh_key::Algorithm::Ed25519)
+        );
     }
 
     #[test]

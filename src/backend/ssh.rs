@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::{
     session::{
         config::{AuthMethod, Session},
+        known_hosts::{HostKeyCheckOutcome, HostKeyVerifier},
         ssh_keys::{
             authenticate_with_default_keys, normalize_inline_private_key, private_keys_with_algs,
             session_has_explicit_key,
@@ -33,9 +34,9 @@ pub fn spawn_ssh_terminal(
     runtime: &tokio::runtime::Handle,
     tab_id: String,
     session: Session,
-    cols: u16,
-    rows: u16,
+    (cols, rows): (u16, u16),
     report_directory: bool,
+    host_key_verifier: HostKeyVerifier,
     events: GuardedBackendEventSender,
 ) -> BackendTx {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
@@ -44,9 +45,9 @@ pub fn spawn_ssh_terminal(
         if let Err(err) = run_ssh(
             task_tab.clone(),
             session,
-            cols,
-            rows,
+            (cols, rows),
             report_directory,
+            host_key_verifier,
             cmd_rx,
             events.clone(),
         )
@@ -289,9 +290,9 @@ fn powershell_encoded_command(script: &str) -> String {
 async fn run_ssh(
     tab_id: String,
     session: Session,
-    cols: u16,
-    rows: u16,
+    (cols, rows): (u16, u16),
     report_directory: bool,
+    host_key_verifier: HostKeyVerifier,
     mut commands: mpsc::UnboundedReceiver<BackendCommand>,
     events: GuardedBackendEventSender,
 ) -> Result<()> {
@@ -309,9 +310,8 @@ async fn run_ssh(
             &tab_id,
             &session,
             &events,
-            ClientHandler {
-                server_info: Some(server_info),
-            },
+            &host_key_verifier,
+            Arc::new(std::sync::Mutex::new(Some(server_info))),
         )
         .await?,
     ));
@@ -537,9 +537,9 @@ async fn connect_and_authenticate(
     tab_id: &str,
     session: &Session,
     events: &GuardedBackendEventSender,
-    handler: ClientHandler,
+    host_key_verifier: &HostKeyVerifier,
+    server_info: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
 ) -> Result<russh::client::Handle<ClientHandler>> {
-    let config = Arc::new(crate::session::config::ssh_client_config());
     let addr = format!("{}:{}", session.host, session.port);
     tracing::info!(
         "[ssh] initiating tcp connection to {} (user: {})",
@@ -562,10 +562,52 @@ async fn connect_and_authenticate(
         tab_id: tab_id.to_string(),
         text: status_text,
     });
-    let stream = crate::session::config::connect_proxy(session).await?;
-    let mut handle = client::connect_stream(config, stream, handler)
-        .await
-        .with_context(|| format!("connect {addr} failed"))?;
+
+    let mut retried_after_approval = false;
+    let mut handle = loop {
+        let known_algorithms = host_key_verifier.known_algorithms(&session.host, session.port);
+        let config = Arc::new(crate::session::config::ssh_client_config_for_host(
+            &known_algorithms,
+        ));
+        let host_key_outcome = Arc::new(std::sync::Mutex::new(None));
+        let handler = ClientHandler {
+            server_info: Arc::clone(&server_info),
+            tab_id: tab_id.to_string(),
+            session_name: session.name.clone(),
+            host: session.host.clone(),
+            port: session.port,
+            verifier: host_key_verifier.clone(),
+            events: events.clone(),
+            host_key_outcome: Arc::clone(&host_key_outcome),
+        };
+        let stream = crate::session::config::connect_proxy(session).await?;
+        match client::connect_stream(config, stream, handler).await {
+            Ok(handle) => break handle,
+            Err(err) => {
+                let outcome = *host_key_outcome.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Some(HostKeyCheckOutcome::Rejected) => {
+                        return Err(anyhow!(rust_i18n::t!("host_key_rejected").to_string()));
+                    }
+                    Some(HostKeyCheckOutcome::Revoked) => {
+                        return Err(anyhow!(rust_i18n::t!("host_key_revoked").to_string()));
+                    }
+                    Some(HostKeyCheckOutcome::ApprovedByUser) if !retried_after_approval => {
+                        // The remote sshd may have hit LoginGraceTime while waiting for
+                        // the user to review the fingerprint. Now that the key is trusted,
+                        // reconnect once transparently.
+                        retried_after_approval = true;
+                        tracing::info!(
+                            "[ssh] handshake closed after host key approval for {}, retrying once: {err}",
+                            addr
+                        );
+                        continue;
+                    }
+                    _ => return Err(err).with_context(|| format!("connect {addr} failed")),
+                }
+            }
+        }
+    };
 
     tracing::debug!("[ssh] tcp connected to {}", addr);
 
@@ -1220,7 +1262,14 @@ fn supports_posix_launcher(server_id: &[u8]) -> bool {
 }
 
 struct ClientHandler {
-    server_info: Option<tokio::sync::oneshot::Sender<bool>>,
+    server_info: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+    tab_id: String,
+    session_name: String,
+    host: String,
+    port: u16,
+    verifier: HostKeyVerifier,
+    events: GuardedBackendEventSender,
+    host_key_outcome: Arc<std::sync::Mutex<Option<HostKeyCheckOutcome>>>,
 }
 
 #[async_trait]
@@ -1234,7 +1283,12 @@ impl Handler for ClientHandler {
         _: u32,
         session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if let Some(reply) = self.server_info.take() {
+        if let Some(reply) = self
+            .server_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = reply.send(supports_posix_launcher(session.remote_sshid()));
         }
         Ok(())
@@ -1242,9 +1296,30 @@ impl Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let outcome = self
+            .verifier
+            .verify(
+                &self.tab_id,
+                &self.session_name,
+                &self.host,
+                self.port,
+                server_public_key,
+                |request| {
+                    self.events.is_current()
+                        && self.events.send(BackendEvent::VerifyHostKey(request)).is_ok()
+                },
+            )
+            .await;
+        *self
+            .host_key_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        Ok(matches!(
+            outcome,
+            HostKeyCheckOutcome::Trusted | HostKeyCheckOutcome::ApprovedByUser
+        ))
     }
 }
 

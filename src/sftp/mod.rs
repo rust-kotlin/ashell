@@ -36,6 +36,7 @@ use rust_i18n::t;
 use crate::{
     session::{
         config::{AuthMethod, Session},
+        known_hosts::{HostKeyCheckOutcome, HostKeyVerifier},
         ssh_keys::{
             authenticate_with_default_keys, normalize_inline_private_key, private_keys_with_algs,
             session_has_explicit_key,
@@ -170,6 +171,7 @@ impl TransferStateFlag {
 #[derive(Clone)]
 pub struct SftpHandle {
     pub commands: UnboundedSender<SftpCommand>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl SftpHandle {
@@ -245,6 +247,7 @@ impl SftpHandle {
     }
 
     pub fn close(&self) {
+        let _ = self.cancel_tx.send(true);
         let _ = self.commands.send(SftpCommand::Close);
     }
 
@@ -265,16 +268,20 @@ pub fn spawn_sftp(
     runtime: &tokio::runtime::Handle,
     tab_id: String,
     session: Session,
+    host_key_verifier: HostKeyVerifier,
     events: std::sync::mpsc::Sender<BackendEvent>,
 ) -> SftpHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let cmd_tx_clone = cmd_tx.clone();
     drop(runtime.spawn(async move {
         if let Err(err) = run_sftp(
             tab_id.clone(),
             session,
+            host_key_verifier,
             cmd_rx,
             cmd_tx_clone,
+            cancel_rx,
             events.clone(),
         )
         .await
@@ -286,17 +293,25 @@ pub fn spawn_sftp(
             });
         }
     }));
-    SftpHandle { commands: cmd_tx }
+    SftpHandle {
+        commands: cmd_tx,
+        cancel_tx,
+    }
 }
 
 async fn run_sftp(
     tab_id: String,
     session: Session,
+    host_key_verifier: HostKeyVerifier,
     mut commands: UnboundedReceiver<SftpCommand>,
     commands_tx: UnboundedSender<SftpCommand>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     events: std::sync::mpsc::Sender<BackendEvent>,
 ) -> Result<()> {
-    let handle = connect_and_authenticate(&session).await?;
+    let handle = tokio::select! {
+        res = connect_and_authenticate(&tab_id, &session, &host_key_verifier, &events) => res?,
+        _ = cancel_rx.wait_for(|cancelled| *cancelled) => return Ok(()),
+    };
     let sftp = open_sftp_session(&handle).await?;
 
     let home = sftp
@@ -762,14 +777,49 @@ async fn emit_entries(
 }
 
 async fn connect_and_authenticate(
+    tab_id: &str,
     session: &Session,
+    host_key_verifier: &HostKeyVerifier,
+    events: &std::sync::mpsc::Sender<BackendEvent>,
 ) -> Result<Arc<russh::client::Handle<SftpClientHandler>>> {
-    let config = Arc::new(crate::session::config::ssh_client_config());
     let addr = format!("{}:{}", session.host, session.port);
-    let stream = crate::session::config::connect_proxy(session).await?;
-    let mut handle = client::connect_stream(config, stream, SftpClientHandler)
-        .await
-        .with_context(|| format!("connect {addr} failed"))?;
+    let mut retried_after_approval = false;
+    let mut handle = loop {
+        let known_algorithms = host_key_verifier.known_algorithms(&session.host, session.port);
+        let config = Arc::new(crate::session::config::ssh_client_config_for_host(
+            &known_algorithms,
+        ));
+        let host_key_outcome = Arc::new(std::sync::Mutex::new(None));
+        let handler = SftpClientHandler {
+            tab_id: tab_id.to_string(),
+            session_name: session.name.clone(),
+            host: session.host.clone(),
+            port: session.port,
+            verifier: host_key_verifier.clone(),
+            events: events.clone(),
+            host_key_outcome: Arc::clone(&host_key_outcome),
+        };
+        let stream = crate::session::config::connect_proxy(session).await?;
+        match client::connect_stream(config, stream, handler).await {
+            Ok(handle) => break handle,
+            Err(err) => {
+                let outcome = *host_key_outcome.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Some(HostKeyCheckOutcome::Rejected) => {
+                        return Err(anyhow!(rust_i18n::t!("host_key_rejected").to_string()));
+                    }
+                    Some(HostKeyCheckOutcome::Revoked) => {
+                        return Err(anyhow!(rust_i18n::t!("host_key_revoked").to_string()));
+                    }
+                    Some(HostKeyCheckOutcome::ApprovedByUser) if !retried_after_approval => {
+                        retried_after_approval = true;
+                        continue;
+                    }
+                    _ => return Err(err).with_context(|| format!("connect {addr} failed")),
+                }
+            }
+        }
+    };
 
     let authed = match session.auth {
         AuthMethod::Password => handle
@@ -1920,7 +1970,15 @@ async fn extract_archive_to(path: &Path, target_dir: &Path) -> Result<()> {
 }
 
 #[derive(Clone)]
-struct SftpClientHandler;
+struct SftpClientHandler {
+    tab_id: String,
+    session_name: String,
+    host: String,
+    port: u16,
+    verifier: HostKeyVerifier,
+    events: std::sync::mpsc::Sender<BackendEvent>,
+    host_key_outcome: Arc<std::sync::Mutex<Option<HostKeyCheckOutcome>>>,
+}
 
 #[async_trait]
 impl Handler for SftpClientHandler {
@@ -1928,9 +1986,27 @@ impl Handler for SftpClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let outcome = self
+            .verifier
+            .verify(
+                &self.tab_id,
+                &self.session_name,
+                &self.host,
+                self.port,
+                server_public_key,
+                |request| self.events.send(BackendEvent::VerifyHostKey(request)).is_ok(),
+            )
+            .await;
+        *self
+            .host_key_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        Ok(matches!(
+            outcome,
+            HostKeyCheckOutcome::Trusted | HostKeyCheckOutcome::ApprovedByUser
+        ))
     }
 }
 

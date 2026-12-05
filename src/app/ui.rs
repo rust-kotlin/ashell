@@ -5536,6 +5536,395 @@ impl Ashell {
                 .into_any_element(),
         }
     }
+
+    fn render_host_key_prompt_overlay(
+        &self,
+        prompt: &crate::session::known_hosts::HostKeyVerificationRequest,
+        total_pending: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::session::known_hosts::{HostKeyDecision, HostKeyPromptKind};
+
+        let request_id = prompt.id;
+        let is_changed = matches!(prompt.kind, HostKeyPromptKind::Changed { .. });
+        let addr = prompt.display_addr();
+        let host_display = if !prompt.session_name.trim().is_empty()
+            && prompt.session_name.trim() != addr
+            && prompt.session_name.trim() != prompt.host
+        {
+            format!("{} ({})", prompt.session_name.trim(), addr)
+        } else {
+            addr
+        };
+        let algorithm = prompt.algorithm.clone();
+        let fingerprint = prompt.fingerprint.clone();
+        let fingerprint_for_copy = fingerprint.clone();
+        let is_copied = self.host_key_copied_id == Some(request_id);
+        let mono_font = self.terminal_font_family.clone();
+        let existing_keys = match &prompt.kind {
+            HostKeyPromptKind::Changed { existing } => existing.clone(),
+            HostKeyPromptKind::Unknown => Vec::new(),
+        };
+
+        let title = if is_changed {
+            t!("host_key_changed_title").to_string()
+        } else {
+            t!("host_key_verify_title").to_string()
+        };
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(gpui::Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.52,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(500.))
+                    .max_w(px(540.))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if is_changed {
+                        cx.theme().danger.opacity(0.6)
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(cx.theme().popover)
+                    .shadow_lg()
+                    .child(
+                        v_flex()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if is_changed {
+                                            IconName::TriangleAlert
+                                        } else {
+                                            IconName::Info
+                                        })
+                                        .text_color(if is_changed {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().primary
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(ui_rems(1.1))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_changed {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().foreground
+                                            })
+                                            .child(title),
+                                    )
+                                    .when(total_pending > 1, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary)
+                                                .text_size(ui_rems(0.8))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("1 / {total_pending}")),
+                                        )
+                                    }),
+                            )
+                            .child(if is_changed {
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().danger.opacity(0.4))
+                                    .bg(cx.theme().danger.opacity(0.1))
+                                    .text_size(ui_rems(0.9))
+                                    .text_color(cx.theme().danger)
+                                    .child(t!("host_key_changed_desc").to_string())
+                            } else {
+                                div()
+                                    .text_size(ui_rems(0.9))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t!("host_key_unknown_desc").to_string())
+                            })
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().secondary.opacity(0.5))
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(ui_rems(0.8))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(t!("host_key_host_label").to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(ui_rems(0.95))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(host_display),
+                                            ),
+                                    )
+                                    .when(!is_changed, |el| {
+                                        el.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_rems(0.8))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(
+                                                            t!("host_key_algorithm_label")
+                                                                .to_string(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(ui_rems(0.9))
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(algorithm.clone()),
+                                                ),
+                                        )
+                                    })
+                                    .when(is_changed && !existing_keys.is_empty(), |el| {
+                                        let mono_old = mono_font.clone();
+                                        let old_bg = cx.theme().background.opacity(0.7);
+                                        let muted_fg = cx.theme().muted_foreground;
+                                        el.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_rems(0.8))
+                                                        .text_color(muted_fg)
+                                                        .child(
+                                                            t!(
+                                                                "host_key_previous_fingerprint_label"
+                                                            )
+                                                            .to_string(),
+                                                        ),
+                                                )
+                                                .children(existing_keys.into_iter().map(
+                                                    move |recorded| {
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .p_2()
+                                                            .rounded_sm()
+                                                            .bg(old_bg)
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono_old.clone())
+                                                                    .text_size(ui_rems(0.78))
+                                                                    .text_color(muted_fg)
+                                                                    .child(recorded.algorithm),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono_old.clone())
+                                                                    .text_size(ui_rems(0.82))
+                                                                    .text_color(muted_fg)
+                                                                    .child(recorded.fingerprint),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(ui_rems(0.8))
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(if is_changed {
+                                                                t!(
+                                                                    "host_key_current_fingerprint_label"
+                                                                )
+                                                                .to_string()
+                                                            } else {
+                                                                t!("host_key_fingerprint_label")
+                                                                    .to_string()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        pointer_button("host-key-copy-fingerprint")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(if is_copied {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::Copy
+                                                            })
+                                                            .label(if is_copied {
+                                                                t!("host_key_copied").to_string()
+                                                            } else {
+                                                                t!("menu_copy").to_string()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.copy_host_key_fingerprint(
+                                                                        request_id,
+                                                                        fingerprint_for_copy
+                                                                            .clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .p_2()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(if is_changed {
+                                                        cx.theme().danger.opacity(0.35)
+                                                    } else {
+                                                        cx.theme().border
+                                                    })
+                                                    .bg(cx.theme().background)
+                                                    .when(is_changed, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(ui_rems(0.78))
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(algorithm),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font)
+                                                            .text_size(ui_rems(0.85))
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(fingerprint),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(if is_changed {
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        pointer_button("host-key-replace")
+                                            .danger()
+                                            .label(t!("host_key_replace_and_trust").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::TrustAndSave,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        pointer_button("host-key-trust-once")
+                                            .label(t!("host_key_trust_once").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::TrustOnce,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        pointer_button("host-key-reject")
+                                            .primary()
+                                            .label(t!("host_key_cancel_connection").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::Reject,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            } else {
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        pointer_button("host-key-reject")
+                                            .label(t!("cancel").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::Reject,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        pointer_button("host-key-trust-once")
+                                            .label(t!("host_key_trust_once").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::TrustOnce,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        pointer_button("host-key-trust-save")
+                                            .primary()
+                                            .label(t!("host_key_trust_and_save").to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_host_key_prompt(
+                                                    request_id,
+                                                    HostKeyDecision::TrustAndSave,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }),
+                    ),
+            )
+    }
 }
 
 impl Render for Ashell {
@@ -5991,7 +6380,11 @@ impl Render for Ashell {
                         ),
                 )
             })
-            .when_some(self.connection_progress.clone(), |this, progress| {
+            .when_some(
+                self.connection_progress
+                    .clone()
+                    .filter(|_| self.pending_host_key_prompts.is_empty()),
+                |this, progress| {
                 this.child(
                     div()
                         .absolute()
@@ -6099,6 +6492,13 @@ impl Render for Ashell {
                                 ),
                         ),
                 )
+            })
+            .when_some(self.pending_host_key_prompts.front(), |this, prompt| {
+                this.child(self.render_host_key_prompt_overlay(
+                    prompt,
+                    self.pending_host_key_prompts.len(),
+                    cx,
+                ))
             })
             .on_prepaint({
                 let view = cx.entity().clone();

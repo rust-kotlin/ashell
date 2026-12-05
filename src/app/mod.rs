@@ -352,6 +352,10 @@ pub(crate) struct Ashell {
     pub(crate) connection_scroll_handle: gpui::ScrollHandle,
     pub(crate) saved_sessions_overflowing: bool,
     pub(crate) connection_progress: Option<ConnectionProgress>,
+    pub(crate) host_key_verifier: crate::session::known_hosts::HostKeyVerifier,
+    pub(crate) pending_host_key_prompts:
+        std::collections::VecDeque<crate::session::known_hosts::HostKeyVerificationRequest>,
+    pub(crate) host_key_copied_id: Option<u64>,
     pub(crate) check_terminal_directory: bool,
     pub(crate) pending_sftp_path_sync: Option<String>,
     pub(crate) sftp_context_menu: Option<SftpContextMenuState>,
@@ -878,6 +882,9 @@ impl Ashell {
             connection_scroll_handle: gpui::ScrollHandle::new(),
             saved_sessions_overflowing: false,
             connection_progress: None,
+            host_key_verifier: crate::session::known_hosts::HostKeyVerifier::new(),
+            pending_host_key_prompts: std::collections::VecDeque::new(),
+            host_key_copied_id: None,
             check_terminal_directory: true,
             pending_sftp_path_sync: Some("/".into()),
             sftp_context_menu: None,
@@ -1423,6 +1430,15 @@ impl Ashell {
                     }
                     self.status = text.into();
                 }
+                BackendEvent::VerifyHostKey(request) => {
+                    if !self.tabs.iter().any(|tab| tab.id == request.tab_id) {
+                        request
+                            .reply
+                            .respond(crate::session::known_hosts::HostKeyDecision::Reject);
+                        continue;
+                    }
+                    self.pending_host_key_prompts.push_back(request);
+                }
                 BackendEvent::Connected { tab_id } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.connected = true;
@@ -1604,6 +1620,7 @@ impl Ashell {
                     }
                 }
                 BackendEvent::Closed { tab_id, reason } => {
+                    self.dismiss_host_key_prompts_for_tab(&tab_id);
                     self.terminal_mouse_presses
                         .retain(|_, press| press.tab_id() != tab_id);
                     if self
@@ -2065,9 +2082,9 @@ impl Ashell {
                     self.runtime.handle(),
                     tab_id.clone(),
                     session.clone(),
-                    self.tabs[ix].cols,
-                    self.tabs[ix].rows,
+                    (self.tabs[ix].cols, self.tabs[ix].rows),
                     self.config.cache.ssh_report_directory,
+                    self.host_key_verifier.clone(),
                     backend_events.clone(),
                 ),
                 _ => continue,
@@ -2102,6 +2119,81 @@ impl Ashell {
             self.connection_progress = None;
             self.handle_tab_close(tab_id, cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_host_key_prompts_for_tab(&mut self, tab_id: &str) {
+        let mut retained = std::collections::VecDeque::with_capacity(
+            self.pending_host_key_prompts.len(),
+        );
+        while let Some(prompt) = self.pending_host_key_prompts.pop_front() {
+            if prompt.tab_id == tab_id {
+                if self.host_key_copied_id == Some(prompt.id) {
+                    self.host_key_copied_id = None;
+                }
+                prompt
+                    .reply
+                    .respond(crate::session::known_hosts::HostKeyDecision::Reject);
+            } else {
+                retained.push_back(prompt);
+            }
+        }
+        self.pending_host_key_prompts = retained;
+    }
+
+    pub(crate) fn resolve_host_key_prompt(
+        &mut self,
+        request_id: u64,
+        decision: crate::session::known_hosts::HostKeyDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(position) = self
+            .pending_host_key_prompts
+            .iter()
+            .position(|prompt| prompt.id == request_id)
+        else {
+            return;
+        };
+        let Some(prompt) = self.pending_host_key_prompts.remove(position) else {
+            return;
+        };
+        if self.host_key_copied_id == Some(request_id) {
+            self.host_key_copied_id = None;
+        }
+        prompt.reply.respond(decision);
+        if decision == crate::session::known_hosts::HostKeyDecision::Reject {
+            let sftp_group_ids: Vec<String> = self
+                .tab_groups
+                .iter()
+                .filter(|group| group.sftp_tab_id.as_deref() == Some(prompt.tab_id.as_str()))
+                .map(|group| group.id.clone())
+                .collect();
+            for group_id in sftp_group_ids {
+                if let Some(handle) = self.sftp_handles.remove(&group_id) {
+                    handle.close();
+                }
+            }
+            if self
+                .connection_progress
+                .as_ref()
+                .is_some_and(|progress| progress.tab_id == prompt.tab_id)
+            {
+                self.connection_progress = None;
+                self.handle_tab_close(prompt.tab_id, cx);
+            }
+            self.status = t!("host_key_rejected").to_string().into();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_host_key_fingerprint(
+        &mut self,
+        request_id: u64,
+        fingerprint: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(fingerprint));
+        self.host_key_copied_id = Some(request_id);
         cx.notify();
     }
 
