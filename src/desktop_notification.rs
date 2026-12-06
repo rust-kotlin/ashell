@@ -225,9 +225,9 @@ fn set_windows_taskbar_badge(window_handle: isize, unread: bool) -> windows::cor
         unsafe { CoCreateInstance(&TaskbarList, None::<&IUnknown>, CLSCTX_INPROC_SERVER)? };
     unsafe { taskbar.HrInit()? };
 
-    let hwnd = HWND(window_handle);
+    let hwnd = HWND(window_handle as *mut core::ffi::c_void);
     if !unread {
-        return unsafe { taskbar.SetOverlayIcon(hwnd, HICON(0), PCWSTR::null()) };
+        return unsafe { taskbar.SetOverlayIcon(hwnd, HICON::default(), PCWSTR::null()) };
     }
 
     let icon_resource = windows_badge_icon_resource();

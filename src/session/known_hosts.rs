@@ -10,7 +10,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use directories::BaseDirs;
+use sha2::{Digest as _, Sha256};
 use ssh_key::{
     Algorithm, HashAlg, PublicKey,
     known_hosts::{Entry, HostPatterns, Marker},
@@ -19,6 +21,14 @@ use ssh_key::{
 use tokio::sync::oneshot;
 
 const KNOWN_HOSTS_FILENAME: &str = "known_hosts";
+const KNOWN_RDP_CERTS_FILENAME: &str = "known_rdp_certs";
+static NEXT_VERIFICATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyProtocol {
+    Ssh,
+    Rdp,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct HostKeyTarget {
@@ -94,12 +104,14 @@ impl HostKeyReply {
 #[derive(Debug, Clone)]
 pub struct HostKeyVerificationRequest {
     pub id: u64,
+    pub protocol: HostKeyProtocol,
     pub tab_id: String,
     pub session_name: String,
     pub host: String,
     pub port: u16,
     pub algorithm: String,
     pub fingerprint: String,
+    pub detail: Option<String>,
     pub kind: HostKeyPromptKind,
     pub reply: HostKeyReply,
 }
@@ -383,7 +395,6 @@ enum CheckOrWait {
 #[derive(Clone)]
 pub struct HostKeyVerifier {
     state: Arc<Mutex<VerifierState>>,
-    next_request_id: Arc<AtomicU64>,
 }
 
 impl HostKeyVerifier {
@@ -393,7 +404,6 @@ impl HostKeyVerifier {
                 store: KnownHostsStore::new_default(),
                 in_flight: HashMap::new(),
             })),
-            next_request_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -404,7 +414,6 @@ impl HostKeyVerifier {
                 store: KnownHostsStore::with_path(path),
                 in_flight: HashMap::new(),
             })),
-            next_request_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -477,13 +486,15 @@ impl HostKeyVerifier {
                     let is_changed = matches!(kind, HostKeyPromptKind::Changed { .. });
                     let (reply_tx, reply_rx) = oneshot::channel();
                     let request = HostKeyVerificationRequest {
-                        id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
+                        id: NEXT_VERIFICATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+                        protocol: HostKeyProtocol::Ssh,
                         tab_id: tab_id.to_string(),
                         session_name: session_name.to_string(),
                         host: host.trim().to_string(),
                         port,
                         algorithm: key.algorithm().to_string(),
                         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                        detail: None,
                         kind,
                         reply: HostKeyReply::new(reply_tx),
                     };
@@ -683,12 +694,11 @@ fn atomic_write_private_file(path: &Path, bytes: &[u8], counter: u64) -> Result<
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
 
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        KNOWN_HOSTS_FILENAME,
-        std::process::id(),
-        counter
-    );
+    let base_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(KNOWN_HOSTS_FILENAME);
+    let tmp_name = format!(".{base_name}.tmp.{}.{counter}", std::process::id());
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_result = (|| -> Result<()> {
@@ -730,6 +740,381 @@ fn atomic_write_private_file(path: &Path, bytes: &[u8], counter: u64) -> Result<
     }
 
     Ok(())
+}
+
+pub fn sha256_cert_fingerprint(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
+}
+
+struct RdpCertStore {
+    path: Option<PathBuf>,
+    session_trusted: HashMap<HostKeyTarget, Vec<String>>,
+    write_counter: u64,
+}
+
+impl RdpCertStore {
+    fn new_default() -> Self {
+        let path = match Self::default_path() {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!("[rdp] failed to resolve known_rdp_certs path: {err:#}");
+                None
+            }
+        };
+        Self {
+            path,
+            session_trusted: HashMap::new(),
+            write_counter: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_path(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            session_trusted: HashMap::new(),
+            write_counter: 0,
+        }
+    }
+
+    fn default_path() -> Result<PathBuf> {
+        let dirs = BaseDirs::new().context("could not determine user home directory")?;
+        Ok(dirs
+            .home_dir()
+            .join(".config")
+            .join("ashell")
+            .join(KNOWN_RDP_CERTS_FILENAME))
+    }
+
+    fn entry_key(target: &HostKeyTarget) -> String {
+        target.display_addr()
+    }
+
+    fn load_entries(&self) -> Vec<(usize, String, String)> {
+        let Some(path) = self.path.as_deref() else {
+            return Vec::new();
+        };
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                tracing::warn!(
+                    "[rdp] failed to read known_rdp_certs {}: {err}",
+                    path.display()
+                );
+                return Vec::new();
+            }
+        };
+        let mut entries = Vec::new();
+        for (index, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(endpoint) = parts.next() else {
+                continue;
+            };
+            let Some(fingerprint) = parts.next() else {
+                continue;
+            };
+            entries.push((
+                index + 1,
+                endpoint.to_ascii_lowercase(),
+                fingerprint.to_string(),
+            ));
+        }
+        entries
+    }
+
+    fn check(&self, host: &str, port: u16, fingerprint: &str) -> StoreCheck {
+        let target = HostKeyTarget::normalize(host, port);
+        if self
+            .session_trusted
+            .get(&target)
+            .is_some_and(|fps| fps.iter().any(|stored| stored == fingerprint))
+        {
+            return StoreCheck::Matched;
+        }
+
+        let expected_key = Self::entry_key(&target);
+        let mut existing = Vec::new();
+        for (line, endpoint, stored_fp) in self.load_entries() {
+            if endpoint != expected_key {
+                continue;
+            }
+            if stored_fp == fingerprint {
+                return StoreCheck::Matched;
+            }
+            if !existing
+                .iter()
+                .any(|item: &RecordedHostKey| item.fingerprint == stored_fp)
+            {
+                existing.push(RecordedHostKey {
+                    algorithm: "X.509 TLS".to_string(),
+                    fingerprint: stored_fp,
+                    line,
+                });
+            }
+        }
+
+        if existing.is_empty() {
+            StoreCheck::Unknown
+        } else {
+            StoreCheck::Changed { existing }
+        }
+    }
+
+    fn trust_for_session(&mut self, host: &str, port: u16, fingerprint: &str) {
+        let target = HostKeyTarget::normalize(host, port);
+        let entry = self.session_trusted.entry(target).or_default();
+        if !entry.iter().any(|stored| stored == fingerprint) {
+            entry.push(fingerprint.to_string());
+        }
+    }
+
+    fn trust_persistently(
+        &mut self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        replace_existing: bool,
+    ) -> Result<()> {
+        let target = HostKeyTarget::normalize(host, port);
+        let Some(path) = self.path.clone() else {
+            return Err(anyhow::anyhow!(
+                "known_rdp_certs storage path is unavailable"
+            ));
+        };
+        let existing_content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(err).with_context(|| format!("read {}", path.display()));
+            }
+        };
+
+        let expected_key = Self::entry_key(&target);
+        let new_line = format!("{expected_key} {fingerprint}");
+        let mut output_lines = Vec::new();
+        let mut already_present = false;
+
+        for raw_line in existing_content.lines() {
+            let trimmed = raw_line.trim();
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(endpoint), Some(stored_fp)) = (parts.next(), parts.next())
+                && !trimmed.starts_with('#')
+                && endpoint.eq_ignore_ascii_case(&expected_key)
+            {
+                if stored_fp == fingerprint {
+                    already_present = true;
+                    output_lines.push(raw_line.to_string());
+                    continue;
+                }
+                if replace_existing {
+                    continue;
+                }
+            }
+            output_lines.push(raw_line.to_string());
+        }
+
+        if !already_present {
+            output_lines.push(new_line);
+        }
+
+        let mut serialized = output_lines.join("\n");
+        if !serialized.is_empty() {
+            serialized.push('\n');
+        }
+
+        self.write_counter = self.write_counter.wrapping_add(1);
+        atomic_write_private_file(&path, serialized.as_bytes(), self.write_counter)?;
+
+        if replace_existing {
+            self.session_trusted.remove(&target);
+        }
+
+        Ok(())
+    }
+}
+
+struct RdpCertVerifierState {
+    store: RdpCertStore,
+    in_flight: HashMap<HostKeyTarget, Vec<oneshot::Sender<PromptOutcome>>>,
+}
+
+struct RdpInFlightGuard {
+    state: Arc<Mutex<RdpCertVerifierState>>,
+    target: HostKeyTarget,
+    outcome: PromptOutcome,
+}
+
+impl Drop for RdpInFlightGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight.remove(&self.target).unwrap_or_default()
+        };
+        for waiter in waiters {
+            let _ = waiter.send(self.outcome);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RdpCertVerifier {
+    state: Arc<Mutex<RdpCertVerifierState>>,
+}
+
+pub(crate) struct RdpCertCheckContext<'a> {
+    pub(crate) tab_id: &'a str,
+    pub(crate) session_name: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) cert_der: &'a [u8],
+    pub(crate) validation_error: &'a str,
+}
+
+impl RdpCertVerifier {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RdpCertVerifierState {
+                store: RdpCertStore::new_default(),
+                in_flight: HashMap::new(),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_path(path: PathBuf) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RdpCertVerifierState {
+                store: RdpCertStore::with_path(path),
+                in_flight: HashMap::new(),
+            })),
+        }
+    }
+
+    pub(crate) async fn verify<F>(
+        &self,
+        ctx: RdpCertCheckContext<'_>,
+        mut send_prompt: F,
+    ) -> HostKeyCheckOutcome
+    where
+        F: FnMut(HostKeyVerificationRequest) -> bool,
+    {
+        let RdpCertCheckContext {
+            tab_id,
+            session_name,
+            host,
+            port,
+            cert_der,
+            validation_error,
+        } = ctx;
+        let fingerprint = sha256_cert_fingerprint(cert_der);
+        let target = HostKeyTarget::normalize(host, port);
+
+        loop {
+            let action = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.store.check(host, port, &fingerprint) {
+                    StoreCheck::Matched => return HostKeyCheckOutcome::Trusted,
+                    StoreCheck::Revoked => return HostKeyCheckOutcome::Revoked,
+                    StoreCheck::Unknown => {
+                        if let Some(waiters) = state.in_flight.get_mut(&target) {
+                            let (tx, rx) = oneshot::channel();
+                            waiters.push(tx);
+                            CheckOrWait::Wait(rx)
+                        } else {
+                            state.in_flight.insert(target.clone(), Vec::new());
+                            CheckOrWait::Prompt(HostKeyPromptKind::Unknown)
+                        }
+                    }
+                    StoreCheck::Changed { existing } => {
+                        if let Some(waiters) = state.in_flight.get_mut(&target) {
+                            let (tx, rx) = oneshot::channel();
+                            waiters.push(tx);
+                            CheckOrWait::Wait(rx)
+                        } else {
+                            state.in_flight.insert(target.clone(), Vec::new());
+                            CheckOrWait::Prompt(HostKeyPromptKind::Changed { existing })
+                        }
+                    }
+                }
+            };
+
+            match action {
+                CheckOrWait::Wait(rx) => match rx.await {
+                    Ok(PromptOutcome::Accepted) => continue,
+                    Ok(PromptOutcome::Rejected) | Err(_) => return HostKeyCheckOutcome::Rejected,
+                },
+                CheckOrWait::Prompt(kind) => {
+                    let mut guard = RdpInFlightGuard {
+                        state: Arc::clone(&self.state),
+                        target: target.clone(),
+                        outcome: PromptOutcome::Rejected,
+                    };
+                    let is_changed = matches!(kind, HostKeyPromptKind::Changed { .. });
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let detail = validation_error.trim();
+                    let request = HostKeyVerificationRequest {
+                        id: NEXT_VERIFICATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+                        protocol: HostKeyProtocol::Rdp,
+                        tab_id: tab_id.to_string(),
+                        session_name: session_name.to_string(),
+                        host: host.trim().to_string(),
+                        port,
+                        algorithm: "X.509 TLS".to_string(),
+                        fingerprint: fingerprint.clone(),
+                        detail: (!detail.is_empty()).then(|| detail.to_string()),
+                        kind,
+                        reply: HostKeyReply::new(reply_tx),
+                    };
+
+                    if !send_prompt(request) {
+                        return HostKeyCheckOutcome::Rejected;
+                    }
+
+                    match reply_rx.await {
+                        Ok(HostKeyDecision::TrustAndSave) => {
+                            let save_result = {
+                                let mut state =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.store.trust_for_session(host, port, &fingerprint);
+                                state
+                                    .store
+                                    .trust_persistently(host, port, &fingerprint, is_changed)
+                            };
+                            if let Err(err) = save_result {
+                                tracing::warn!(
+                                    "[rdp] failed to persist TLS cert for {}:{}: {err:#}",
+                                    host,
+                                    port
+                                );
+                            }
+                            guard.outcome = PromptOutcome::Accepted;
+                            drop(guard);
+                            return HostKeyCheckOutcome::ApprovedByUser;
+                        }
+                        Ok(HostKeyDecision::TrustOnce) => {
+                            {
+                                let mut state =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.store.trust_for_session(host, port, &fingerprint);
+                            }
+                            guard.outcome = PromptOutcome::Accepted;
+                            drop(guard);
+                            return HostKeyCheckOutcome::ApprovedByUser;
+                        }
+                        Ok(HostKeyDecision::Reject) | Err(_) => {
+                            return HostKeyCheckOutcome::Rejected;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -997,6 +1382,209 @@ mod tests {
             assert!(matches!(req2.kind, HostKeyPromptKind::Changed { .. }));
             req2.reply.respond(HostKeyDecision::Reject);
             assert_eq!(task2.await.unwrap(), HostKeyCheckOutcome::Rejected);
+        });
+    }
+
+    #[test]
+    fn rdp_cert_verifier_persists_trusts_and_detects_changed_certs() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("known_rdp_certs");
+            let verifier = super::RdpCertVerifier::with_path(path.clone());
+            let cert_v1 = b"mock-x509-der-certificate-v1";
+            let cert_v2 = b"mock-x509-der-certificate-v2";
+
+            // 1. Unknown cert -> prompts with Rdp protocol & detail -> TrustAndSave
+            let outcome = verifier
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-1",
+                        session_name: "win-desktop",
+                        host: "desktop.example.test",
+                        port: 3389,
+                        cert_der: cert_v1,
+                        validation_error: "self-signed certificate",
+                    },
+                    |req| {
+                        assert_eq!(req.protocol, super::HostKeyProtocol::Rdp);
+                        assert_eq!(req.kind, HostKeyPromptKind::Unknown);
+                        assert_eq!(req.detail.as_deref(), Some("self-signed certificate"));
+                        assert_eq!(req.fingerprint, super::sha256_cert_fingerprint(cert_v1));
+                        req.reply.respond(HostKeyDecision::TrustAndSave);
+                        true
+                    },
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::ApprovedByUser);
+
+            // File must exist with private permissions on Unix.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            // 2. Fresh verifier instance auto-trusts saved fingerprint without prompting.
+            let reloaded = super::RdpCertVerifier::with_path(path.clone());
+            let outcome = reloaded
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-2",
+                        session_name: "win-desktop",
+                        host: "desktop.example.test",
+                        port: 3389,
+                        cert_der: cert_v1,
+                        validation_error: "",
+                    },
+                    |_| panic!("saved RDP certificate must not prompt again"),
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::Trusted);
+
+            // 3. Different cert triggers Changed prompt -> Replace & Trust updates disk cleanly.
+            let outcome = reloaded
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-3",
+                        session_name: "win-desktop",
+                        host: "desktop.example.test",
+                        port: 3389,
+                        cert_der: cert_v2,
+                        validation_error: "",
+                    },
+                    |req| {
+                        assert_eq!(req.protocol, super::HostKeyProtocol::Rdp);
+                        assert_eq!(req.detail, None);
+                        match &req.kind {
+                            HostKeyPromptKind::Changed { existing } => {
+                                assert_eq!(existing.len(), 1);
+                                assert_eq!(
+                                    existing[0].fingerprint,
+                                    super::sha256_cert_fingerprint(cert_v1)
+                                );
+                            }
+                            other => panic!("expected Changed prompt, got {other:?}"),
+                        }
+                        req.reply.respond(HostKeyDecision::TrustAndSave);
+                        true
+                    },
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::ApprovedByUser);
+
+            // Reloaded file has only v2 now.
+            let saved_text = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved_text.contains(&super::sha256_cert_fingerprint(cert_v1)));
+            assert!(saved_text.contains(&super::sha256_cert_fingerprint(cert_v2)));
+
+            // 4. Bare IPv6 and bracketed IPv6 map to the exact same stored trust entry.
+            let outcome = reloaded
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-4",
+                        session_name: "ipv6-win",
+                        host: "2001:db8::1",
+                        port: 3389,
+                        cert_der: cert_v1,
+                        validation_error: "",
+                    },
+                    |req| {
+                        assert_eq!(req.display_addr(), "[2001:db8::1]:3389");
+                        req.reply.respond(HostKeyDecision::TrustAndSave);
+                        true
+                    },
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::ApprovedByUser);
+
+            let outcome = reloaded
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-5",
+                        session_name: "ipv6-win",
+                        host: "[2001:db8::1]",
+                        port: 3389,
+                        cert_der: cert_v1,
+                        validation_error: "",
+                    },
+                    |_| panic!("bracketed IPv6 must match bare IPv6 trust entry"),
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::Trusted);
+        });
+    }
+
+    #[test]
+    fn rdp_cert_verifier_trust_once_does_not_persist_and_reject_denies() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("known_rdp_certs");
+            let verifier = super::RdpCertVerifier::with_path(path.clone());
+            let cert_once = b"mock-x509-der-once";
+            let cert_reject = b"mock-x509-der-reject";
+
+            let outcome = verifier
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-1",
+                        session_name: "temp",
+                        host: "198.51.100.20",
+                        port: 3389,
+                        cert_der: cert_once,
+                        validation_error: "untrusted root",
+                    },
+                    |req| {
+                        req.reply.respond(HostKeyDecision::TrustOnce);
+                        true
+                    },
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::ApprovedByUser);
+            assert!(!path.exists());
+
+            // Same process remembers session trust.
+            let outcome = verifier
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-1",
+                        session_name: "temp",
+                        host: "198.51.100.20",
+                        port: 3389,
+                        cert_der: cert_once,
+                        validation_error: "untrusted root",
+                    },
+                    |_| panic!("session-trusted RDP cert should not prompt twice"),
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::Trusted);
+
+            // Rejected cert returns Rejected.
+            let outcome = verifier
+                .verify(
+                    super::RdpCertCheckContext {
+                        tab_id: "rdp-2",
+                        session_name: "denied",
+                        host: "198.51.100.21",
+                        port: 3389,
+                        cert_der: cert_reject,
+                        validation_error: "hostname mismatch",
+                    },
+                    |req| {
+                        req.reply.respond(HostKeyDecision::Reject);
+                        true
+                    },
+                )
+                .await;
+            assert_eq!(outcome, HostKeyCheckOutcome::Rejected);
         });
     }
 }

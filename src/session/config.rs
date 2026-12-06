@@ -44,6 +44,8 @@ pub struct Session {
     pub group: String,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub domain: String,
     pub user: String,
     pub auth: AuthMethod,
     #[serde(default)]
@@ -83,6 +85,7 @@ impl Session {
             group: String::new(),
             host,
             port,
+            domain: String::new(),
             user,
             auth: AuthMethod::Password,
             password,
@@ -116,6 +119,7 @@ impl Session {
             group: String::new(),
             host,
             port,
+            domain: String::new(),
             user,
             auth: AuthMethod::Key,
             password: String::new(),
@@ -142,6 +146,7 @@ impl Session {
             group: String::new(),
             host: port_name,
             port: 0,
+            domain: String::new(),
             user: String::new(),
             auth: AuthMethod::Password,
             password: String::new(),
@@ -156,6 +161,43 @@ impl Session {
             proxy_password: String::new(),
             protocol: "serial".to_string(),
             baud_rate,
+            terminal_encoding: TextEncoding::Utf8,
+        }
+    }
+
+    pub fn rdp(
+        host: String,
+        port: u16,
+        domain: String,
+        user: String,
+        password: String,
+    ) -> Self {
+        let name = if user.is_empty() {
+            host.clone()
+        } else {
+            format!("{user}@{host}")
+        };
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name,
+            group: String::new(),
+            host,
+            port,
+            domain,
+            user,
+            auth: AuthMethod::Password,
+            password,
+            private_key_path: String::new(),
+            private_key_inline: String::new(),
+            passphrase: String::new(),
+            last_used: None,
+            proxy_type: "none".to_string(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_user: String::new(),
+            proxy_password: String::new(),
+            protocol: "rdp".to_string(),
+            baud_rate: 115200,
             terminal_encoding: TextEncoding::Utf8,
         }
     }
@@ -215,6 +257,10 @@ pub enum SavedTerminalTab {
         session: Session,
     },
     Serial {
+        id: String,
+        session: Session,
+    },
+    Rdp {
         id: String,
         session: Session,
     },
@@ -2211,6 +2257,7 @@ mod tests {
             group: String::new(),
             host: "1.2.3.4".to_string(),
             port: 22,
+            domain: String::new(),
             user: "root".to_string(),
             auth: AuthMethod::Password,
             password: "pwd".to_string(),
@@ -2337,6 +2384,47 @@ mod tests {
         let mut store = ConfigStore::in_memory();
         store.set_key_binding("OpenSettings", "none");
         assert_eq!(store.key_bindings().get("OpenSettings").unwrap(), "none");
+    }
+
+    #[test]
+    fn test_rdp_session_and_saved_tab_roundtrip() {
+        let session = Session::rdp(
+            "rdp.example.test".to_string(),
+            3389,
+            "CORP".to_string(),
+            "alice".to_string(),
+            "secret".to_string(),
+        );
+        assert_eq!(session.protocol, "rdp");
+        assert_eq!(session.domain, "CORP");
+        assert_eq!(session.port, 3389);
+
+        let saved = SavedTerminalTab::Rdp {
+            id: "rdp-tab-1".to_string(),
+            session: session.clone(),
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: SavedTerminalTab = serde_json::from_str(&json).unwrap();
+        match restored {
+            SavedTerminalTab::Rdp {
+                id,
+                session: restored_session,
+            } => {
+                assert_eq!(id, "rdp-tab-1");
+                assert_eq!(restored_session.protocol, "rdp");
+                assert_eq!(restored_session.domain, "CORP");
+                assert_eq!(restored_session.host, "rdp.example.test");
+                assert_eq!(restored_session.port, 3389);
+            }
+            _ => panic!("expected SavedTerminalTab::Rdp"),
+        }
+
+        // Legacy sessions without `domain` field deserialize cleanly.
+        let legacy: Session = serde_json::from_str(
+            r#"{"id":"legacy","name":"Legacy","host":"example.test","port":22,"user":"root","auth":"password"}"#,
+        )
+        .unwrap();
+        assert!(legacy.domain.is_empty());
     }
 
     #[test]

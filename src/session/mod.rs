@@ -264,6 +264,12 @@ impl Ashell {
                                     session,
                                 })
                             }
+                            TabKind::Rdp => {
+                                tab.session.clone().map(|session| SavedTerminalTab::Rdp {
+                                    id: tab.id.clone(),
+                                    session,
+                                })
+                            }
                         }
                     })
                     .collect::<Vec<_>>();
@@ -394,6 +400,23 @@ impl Ashell {
                                 backend_events,
                             ),
                         )
+                    }
+                    SavedTerminalTab::Rdp { id, session } => {
+                        if id.is_empty() || restored_tab_ids.contains(&id) {
+                            continue;
+                        }
+                        let backend_events =
+                            crate::terminal::GuardedBackendEventSender::new(self.events_tx.clone());
+                        let mut tab = TerminalTab::new_rdp(
+                            id.clone(),
+                            &session,
+                            crate::terminal::BackendTx::Pending,
+                            backend_events,
+                        );
+                        let pending_reason = t!("ssh_reconnect_pending").to_string();
+                        tab.status = pending_reason.clone();
+                        tab.disconnected_reason = Some(pending_reason);
+                        (id, tab)
                     }
                 };
                 tab.resize(DEFAULT_COLS, DEFAULT_ROWS);
@@ -709,6 +732,84 @@ impl Ashell {
             return;
         }
 
+        if self.session_protocol == "rdp" {
+            let session_name = self.session_name_input.read(cx).value().trim().to_string();
+            let session_group = self.session_group.trim().to_string();
+            let host = self.host_input.read(cx).value().trim().to_string();
+            let port = self
+                .port_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(3389);
+            let domain = self.domain_input.read(cx).value().trim().to_string();
+            let user = self.user_input.read(cx).value().trim().to_string();
+            let password = self.password_input.read(cx).value().to_string();
+
+            if host.is_empty() {
+                self.status = t!("rdp_host_required").into();
+                cx.notify();
+                return;
+            }
+
+            if self.ssh_proxy_type != "none" {
+                let proxy_host = self.proxy_host_input.read(cx).value().trim().to_string();
+                let proxy_port_str = self.proxy_port_input.read(cx).value().trim().to_string();
+                let proxy_port = proxy_port_str.parse::<u16>().ok();
+                if proxy_host.is_empty() || proxy_port.is_none() {
+                    self.status = "Proxy host and port are required".into();
+                    cx.notify();
+                    return;
+                }
+            }
+
+            let name = if session_name.is_empty() {
+                host.clone()
+            } else {
+                session_name
+            };
+            let is_editing = self.editing_session_id.is_some();
+            let existing_id = self.editing_session_id.clone();
+            let existing_last_used = existing_id
+                .as_deref()
+                .and_then(|id| self.config.get(id))
+                .and_then(|session| session.last_used.clone());
+
+            let mut session = Session::rdp(host, port, domain, user, password);
+            session.name = name;
+            session.group = session_group;
+            if let Some(id) = existing_id {
+                session.id = id;
+            }
+            session.last_used = existing_last_used;
+            session.proxy_type = self.ssh_proxy_type.clone();
+            session.proxy_host = self.proxy_host_input.read(cx).value().trim().to_string();
+            session.proxy_port = self
+                .proxy_port_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u16>()
+                .ok();
+            session.proxy_user = self.proxy_user_input.read(cx).value().trim().to_string();
+            session.proxy_password = self.proxy_password_input.read(cx).value().to_string();
+
+            self.config.upsert(session.clone());
+            if let Err(err) = self.config.save() {
+                tracing::warn!("failed to save config: {err:#}");
+            }
+
+            if !is_editing {
+                self.open_rdp_session(session, window, cx);
+            }
+            self.editing_session_id = None;
+            self.active_dialog = None;
+            window.close_dialog(cx);
+            cx.notify();
+            return;
+        }
+
         tracing::info!("[ui] user initiating new ssh connection from form");
         let session_name = self.session_name_input.read(cx).value().trim().to_string();
         let session_group = self.session_group.trim().to_string();
@@ -818,6 +919,7 @@ impl Ashell {
         Self::set_input_value(&self.session_name_input, "", window, cx);
         Self::set_input_value(&self.host_input, "", window, cx);
         Self::set_input_value(&self.port_input, "22", window, cx);
+        Self::set_input_value(&self.domain_input, "", window, cx);
         Self::set_input_value(&self.user_input, "root", window, cx);
         Self::set_input_value(&self.password_input, "", window, cx);
         Self::set_input_value(&self.key_path_input, "", window, cx);
@@ -845,6 +947,7 @@ impl Ashell {
         Self::set_input_value(&self.session_name_input, session.name.clone(), window, cx);
         Self::set_input_value(&self.host_input, session.host.clone(), window, cx);
         Self::set_input_value(&self.port_input, session.port.to_string(), window, cx);
+        Self::set_input_value(&self.domain_input, session.domain.clone(), window, cx);
         Self::set_input_value(&self.user_input, session.user.clone(), window, cx);
         Self::set_input_value(&self.password_input, session.password.clone(), window, cx);
         Self::set_input_value(
@@ -1245,10 +1348,10 @@ impl Ashell {
             cx.notify();
             return;
         };
-        if session.protocol == "serial" {
-            self.open_serial_session(session, cx);
-        } else {
-            self.open_ssh_session(session, window, cx);
+        match session.protocol.as_str() {
+            "serial" => self.open_serial_session(session, cx),
+            "rdp" => self.open_rdp_session(session, window, cx),
+            _ => self.open_ssh_session(session, window, cx),
         }
     }
 
@@ -1465,6 +1568,84 @@ impl Ashell {
             }
         }
         self.status = "serial tab opened".into();
+        self.update_terminal_focus(previous_active_tab.as_deref());
+        self.save_tabs_state_background();
+        cx.notify();
+    }
+
+    pub(crate) fn open_rdp_session(
+        &mut self,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_active_tab = self.active_tab.clone();
+        tracing::info!(
+            "[session] opening rdp tab for session '{}' ({}:{})",
+            session.name,
+            session.host,
+            session.port
+        );
+        let id = Uuid::new_v4().to_string();
+        let (initial_width, initial_height) = self.initial_rdp_dimensions(None);
+        let (adj_w, adj_h) =
+            crate::backend::rdp::adjust_rdp_display_size(initial_width, initial_height);
+        let backend_events =
+            crate::terminal::GuardedBackendEventSender::new(self.events_tx.clone());
+        let backend = crate::backend::rdp::spawn_rdp_session(
+            crate::backend::rdp::RdpLaunchOptions {
+                tab_id: id.clone(),
+                session: session.clone(),
+                initial_width,
+                initial_height,
+                scale_factor: 100,
+                cert_verifier: self.rdp_cert_verifier.clone(),
+                events: backend_events.clone(),
+            },
+        );
+        self.rdp_surfaces.insert(
+            id.clone(),
+            crate::app::RdpSurfaceState {
+                last_requested_size: Some((u32::from(adj_w), u32::from(adj_h))),
+                ..Default::default()
+            },
+        );
+        self.tabs.push(TerminalTab::new_rdp(
+            id.clone(),
+            &session,
+            backend,
+            backend_events,
+        ));
+        self.active_tab = Some(id.clone());
+        self.connection_progress = Some(crate::app::ConnectionProgress {
+            tab_id: id.clone(),
+            title: rust_i18n::t!("connecting").into(),
+            lines: vec![rust_i18n::t!("starting_connection").into()],
+            failed: false,
+        });
+        self.pane_root = PaneLayout::Single(id.clone());
+        self.focused_pane_path = vec![];
+        let group_id = Uuid::new_v4().to_string();
+        self.tab_groups.push(TabGroup {
+            id: group_id.clone(),
+            title: session.name.clone(),
+            pane_root: PaneLayout::Single(id.clone()),
+            sftp: None,
+            sftp_tab_id: None,
+        });
+        self.active_group = Some(group_id);
+        self.ensure_tab_visible(self.tab_groups.len() - 1, window, cx);
+        self.sync_system_tab_to_active_group();
+        if let Some(session_id) = self.active_session_id()
+            && let Some(index) = self
+                .config
+                .sessions()
+                .iter()
+                .position(|s| s.id == session_id)
+        {
+            self.saved_scroll_handle.scroll_to_item(index);
+        }
+        self.status = "rdp tab opened".into();
         self.update_terminal_focus(previous_active_tab.as_deref());
         self.save_tabs_state_background();
         cx.notify();
@@ -1711,6 +1892,28 @@ impl Ashell {
                     );
                     self.tabs[ix].set_backend(backend);
                 }
+                crate::terminal::TabKind::Rdp => {
+                    let (initial_width, initial_height) =
+                        self.initial_rdp_dimensions(Some(tab_id));
+                    let (adj_w, adj_h) =
+                        crate::backend::rdp::adjust_rdp_display_size(initial_width, initial_height);
+                    let surface = self.rdp_surfaces.entry(tab_id.to_string()).or_default();
+                    surface.last_requested_size = Some((u32::from(adj_w), u32::from(adj_h)));
+                    surface.last_clipboard_sig = None;
+                    surface.clipboard_notice = None;
+                    let backend = crate::backend::rdp::spawn_rdp_session(
+                        crate::backend::rdp::RdpLaunchOptions {
+                            tab_id: tab_id.to_string(),
+                            session: session.clone(),
+                            initial_width,
+                            initial_height,
+                            scale_factor: 100,
+                            cert_verifier: self.rdp_cert_verifier.clone(),
+                            events: backend_events.clone(),
+                        },
+                    );
+                    self.tabs[ix].set_backend(backend);
+                }
                 _ => {}
             }
             self.tabs[ix].connected = false;
@@ -1842,6 +2045,7 @@ impl Ashell {
             self.terminal_mouse_hover_cell = None;
         }
         self.terminal_bounds.remove(&id);
+        self.drop_rdp_surface(&id, cx);
         let previous_active_tab = self.active_tab.clone();
         if self
             .connection_progress
@@ -1918,6 +2122,7 @@ impl Ashell {
                 .map(|s| s.to_string())
                 .collect();
             for tab_id in &tab_ids {
+                self.drop_rdp_surface(tab_id, cx);
                 if let Some(ix) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     let mut tab = self.tabs.remove(ix);
                     tab.send_backend(BackendCommand::Close);
@@ -1958,6 +2163,10 @@ impl Ashell {
             for mut tab in self.tabs.drain(..) {
                 tab.clear_terminal_activity();
                 tab.release_retired_images(cx);
+            }
+            let remaining_rdp_ids: Vec<String> = self.rdp_surfaces.keys().cloned().collect();
+            for rdp_id in remaining_rdp_ids {
+                self.drop_rdp_surface(&rdp_id, cx);
             }
             self.system_tab_id = None;
             self.reset_system_monitor_state();
@@ -2115,10 +2324,21 @@ impl Ashell {
     }
 
     pub(crate) fn session_detail(&self, session: &Session) -> String {
-        if session.protocol == "serial" {
-            format!("Serial: {}@{}", session.host, session.baud_rate)
-        } else {
-            format!("{}@{}:{}", session.user, session.host, session.port)
+        match session.protocol.as_str() {
+            "serial" => format!("Serial: {}@{}", session.host, session.baud_rate),
+            "rdp" => {
+                if session.user.is_empty() {
+                    format!("RDP: {}:{}", session.host, session.port)
+                } else if session.domain.is_empty() {
+                    format!("RDP: {}@{}:{}", session.user, session.host, session.port)
+                } else {
+                    format!(
+                        "RDP: {}\\{}@{}:{}",
+                        session.domain, session.user, session.host, session.port
+                    )
+                }
+            }
+            _ => format!("{}@{}:{}", session.user, session.host, session.port),
         }
     }
 
@@ -2210,6 +2430,35 @@ impl Ashell {
                     crate::terminal::BackendTx::Serial(backend),
                     backend_events,
                 )
+            }
+            TabKind::Rdp => {
+                let Some(session) = current_session else {
+                    self.status = "cannot split: no session info".into();
+                    cx.notify();
+                    return;
+                };
+                let (initial_width, initial_height) = self.initial_rdp_dimensions(None);
+                let (adj_w, adj_h) =
+                    crate::backend::rdp::adjust_rdp_display_size(initial_width, initial_height);
+                let backend = crate::backend::rdp::spawn_rdp_session(
+                    crate::backend::rdp::RdpLaunchOptions {
+                        tab_id: new_id.clone(),
+                        session: session.clone(),
+                        initial_width,
+                        initial_height,
+                        scale_factor: 100,
+                        cert_verifier: self.rdp_cert_verifier.clone(),
+                        events: backend_events.clone(),
+                    },
+                );
+                self.rdp_surfaces.insert(
+                    new_id.clone(),
+                    crate::app::RdpSurfaceState {
+                        last_requested_size: Some((u32::from(adj_w), u32::from(adj_h))),
+                        ..Default::default()
+                    },
+                );
+                TerminalTab::new_rdp(new_id.clone(), &session, backend, backend_events)
             }
         };
         tab.resize(DEFAULT_COLS, DEFAULT_ROWS);

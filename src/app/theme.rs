@@ -178,6 +178,9 @@ impl Ashell {
         self.port_input.update(cx, |input, cx| {
             input.set_placeholder(t!("port").to_string(), window, cx);
         });
+        self.domain_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("rdp_domain").to_string(), window, cx);
+        });
         self.user_input.update(cx, |input, cx| {
             input.set_placeholder(t!("user").to_string(), window, cx);
         });

@@ -96,13 +96,14 @@ impl Ashell {
             self.session_protocol = "ssh".to_string();
         }
 
-        let initial_is_serial = self.session_protocol == "serial";
+        let initial_protocol = self.session_protocol.clone();
         let initial_is_editing = self.editing_session_id.is_some();
         let view = cx.entity();
         let session_name_input = self.session_name_input.clone();
         let host_input = self.host_input.clone();
         let focus_host_input = host_input.clone();
         let port_input = self.port_input.clone();
+        let domain_input = self.domain_input.clone();
         let user_input = self.user_input.clone();
         let password_input = self.password_input.clone();
         let key_path_input = self.key_path_input.clone();
@@ -116,11 +117,13 @@ impl Ashell {
 
         window.open_dialog(cx, move |dialog: Dialog, _window, _cx| {
             dialog
-                .title(match (initial_is_serial, initial_is_editing) {
-                    (true, true) => t!("edit_serial_connection"),
-                    (true, false) => t!("new_serial_connection"),
-                    (false, true) => t!("edit_connection"),
-                    (false, false) => t!("new_connection"),
+                .title(match (initial_protocol.as_str(), initial_is_editing) {
+                    ("serial", true) => t!("edit_serial_connection"),
+                    ("serial", false) => t!("new_serial_connection"),
+                    ("rdp", true) => t!("edit_rdp_connection"),
+                    ("rdp", false) => t!("new_rdp_connection"),
+                    (_, true) => t!("edit_connection"),
+                    (_, false) => t!("new_connection"),
                 })
                 .w(px(520.))
                 .overlay_closable(true)
@@ -138,6 +141,7 @@ impl Ashell {
                     let session_name_input = session_name_input.clone();
                     let host_input = host_input.clone();
                     let port_input = port_input.clone();
+                    let domain_input = domain_input.clone();
                     let user_input = user_input.clone();
                     let password_input = password_input.clone();
                     let key_path_input = key_path_input.clone();
@@ -159,6 +163,7 @@ impl Ashell {
                         let protocol = view.read(cx).session_protocol.clone();
                         let is_ssh = protocol == "ssh";
                         let is_serial = protocol == "serial";
+                        let is_rdp = protocol == "rdp";
                         let terminal_encoding = view.read(cx).ssh_terminal_encoding;
                         let (session_group, connection_groups) = {
                             let this = view.read(cx);
@@ -178,7 +183,10 @@ impl Ashell {
                                                     &view,
                                                     |this, _, window, cx| {
                                                         this.set_session_protocol("ssh".to_string(), cx);
-                                                        Self::set_input_value(&this.port_input, "22", window, cx);
+                                                        let current_port = this.port_input.read(cx).value().trim().to_string();
+                                                        if current_port.is_empty() || current_port == "3389" {
+                                                            Self::set_input_value(&this.port_input, "22", window, cx);
+                                                        }
                                                     },
                                                 )),
                                         )
@@ -190,6 +198,27 @@ impl Ashell {
                                                     &view,
                                                     |this, _, _window, cx| {
                                                         this.set_session_protocol("serial".to_string(), cx);
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            pointer_button("proto-rdp")
+                                                .label("RDP")
+                                                .when(is_rdp, |button| button.primary())
+                                                .on_click(window.listener_for(
+                                                    &view,
+                                                    |this, _, window, cx| {
+                                                        this.set_session_protocol("rdp".to_string(), cx);
+                                                        this.set_ssh_auth_method(AuthMethod::Password, cx);
+                                                        let current_port = this.port_input.read(cx).value().trim().to_string();
+                                                        if current_port.is_empty() || current_port == "22" {
+                                                            Self::set_input_value(&this.port_input, "3389", window, cx);
+                                                        }
+                                                        if this.editing_session_id.is_none()
+                                                            && this.user_input.read(cx).value().trim() == "root"
+                                                        {
+                                                            Self::set_input_value(&this.user_input, "", window, cx);
+                                                        }
                                                     },
                                                 )),
                                         ),
@@ -225,6 +254,135 @@ impl Ashell {
                                             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(t!("baud_rate").to_string()))
                                             .child(Input::new(&baud_rate_input).tab_index(3))
                                     )
+                                })
+                                .when(is_rdp, |this| {
+                                    this.child(Input::new(&session_name_input).tab_index(0))
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(t!("connection_group").to_string()),
+                                                )
+                                                .child(session_group_dropdown(
+                                                    "rdp-connection-group-select",
+                                                    1,
+                                                    session_group.clone(),
+                                                    connection_groups.clone(),
+                                                    view.clone(),
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    Input::new(&host_input)
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .tab_index(2),
+                                                )
+                                                .child(
+                                                    Input::new(&port_input)
+                                                        .w(px(96.))
+                                                        .tab_index(3),
+                                                ),
+                                        )
+                                        .child(Input::new(&domain_input).w_full().tab_index(4))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    Input::new(&user_input)
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .tab_index(5),
+                                                )
+                                                .child(
+                                                    Input::new(&password_input)
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .mask_toggle()
+                                                        .tab_index(6),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(t!("proxy").to_string()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .child(
+                                                    pointer_button("rdp-proxy-none")
+                                                        .label(t!("proxy_none").to_string())
+                                                        .when(proxy_type == "none", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "none".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    pointer_button("rdp-proxy-socks5")
+                                                        .label("SOCKS5")
+                                                        .when(proxy_type == "socks5", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "socks5".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    pointer_button("rdp-proxy-http")
+                                                        .label("HTTP")
+                                                        .when(proxy_type == "http", |button| {
+                                                            button.primary()
+                                                        })
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            |this, _, _, cx| {
+                                                                this.set_ssh_proxy_type(
+                                                                    "http".to_string(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .when(show_proxy_fields, |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(Input::new(&proxy_host_input).flex_1())
+                                                    .child(Input::new(&proxy_port_input).w(px(96.))),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(Input::new(&proxy_user_input).flex_1())
+                                                    .child(
+                                                        Input::new(&proxy_password_input).flex_1(),
+                                                    ),
+                                            )
+                                        })
                                 })
                                 .when(is_ssh, |this| {
                                     this.child(
@@ -609,7 +767,7 @@ impl Ashell {
                                                     },
                                                 )),
                                         )
-                                        .when(!is_config, |this| {
+                                        .when(!is_config || !is_ssh, |this| {
                                             this.child(
                                                 pointer_button("connect-ssh-confirm")
                                                     .primary()
@@ -748,20 +906,32 @@ impl Ashell {
                                                             let is_selected =
                                                                 selected_index == ix + 1;
                                                             let name = session.name.clone();
-                                                            let detail = if session.protocol
-                                                                == "serial"
-                                                            {
-                                                                format!(
+                                                            let detail = match session.protocol.as_str() {
+                                                                "serial" => format!(
                                                                     "Serial: {}@{}",
                                                                     session.host, session.baud_rate
-                                                                )
-                                                            } else {
-                                                                format!(
+                                                                ),
+                                                                "rdp" => {
+                                                                    if session.user.is_empty() {
+                                                                        format!(
+                                                                            "RDP: {}:{}",
+                                                                            session.host, session.port
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "RDP: {}@{}:{}",
+                                                                            session.user,
+                                                                            session.host,
+                                                                            session.port
+                                                                        )
+                                                                    }
+                                                                }
+                                                                _ => format!(
                                                                     "{}@{}:{}",
                                                                     session.user,
                                                                     session.host,
                                                                     session.port
-                                                                )
+                                                                ),
                                                             };
                                                             div()
                                                     .id(("selector-open", ix))

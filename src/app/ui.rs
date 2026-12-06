@@ -5,11 +5,11 @@ use std::{
 
 use crate::app::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AppContext as _, Context, DismissEvent, ElementId, Empty,
-    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, PathBuilder, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, bounce, canvas, div, ease_in_out, hsla,
-    point, prelude::FluentBuilder as _, px, relative, uniform_list,
+    Anchor, Animation, AnimationExt as _, AppContext as _, Bounds, Context, Corners, DismissEvent,
+    ElementId, Empty, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, NavigationDirection, ParentElement as _, PathBuilder, Pixels,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, bounce, canvas, div, ease_in_out,
+    hsla, point, prelude::FluentBuilder as _, px, relative, rgb, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable as _, ElementExt, Icon, IconName, InteractiveElementExt as _, Root,
@@ -95,10 +95,13 @@ fn connection_matches_filter(session: &crate::session::config::Session, filter: 
         return true;
     }
 
-    let detail = if session.protocol == "serial" {
-        format!("serial {} {}", session.host, session.baud_rate)
-    } else {
-        format!("ssh {} {} {}", session.user, session.host, session.port)
+    let detail = match session.protocol.as_str() {
+        "serial" => format!("serial {} {}", session.host, session.baud_rate),
+        "rdp" => format!(
+            "rdp {} {} {} {}",
+            session.domain, session.user, session.host, session.port
+        ),
+        _ => format!("ssh {} {} {}", session.user, session.host, session.port),
     };
     format!("{} {} {}", session.name, session.group, detail)
         .to_lowercase()
@@ -269,6 +272,15 @@ impl Ashell {
 
                             if session.protocol == "serial" {
                                 return format!("serial://{}", session.host);
+                            }
+                            if session.protocol == "rdp" {
+                                return format!(
+                                    "rdp://{}",
+                                    crate::session::config::format_host_port_authority(
+                                        &session.host,
+                                        session.port,
+                                    )
+                                );
                             }
 
                             return format!("{}@{}:{}", session.user, session.host, session.port);
@@ -5248,6 +5260,8 @@ impl Ashell {
                         cx.listener(Self::on_terminal_mouse_up_out),
                     )
                     .on_key_down(cx.listener(Self::on_terminal_key_down))
+                    .on_key_up(cx.listener(Self::on_terminal_key_up))
+                    .on_modifiers_changed(cx.listener(Self::on_terminal_modifiers_changed))
                     .on_action(cx.listener(Self::on_terminal_tab_action))
                     .on_action(cx.listener(Self::on_terminal_backtab_action))
                     .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
@@ -5279,58 +5293,312 @@ impl Ashell {
                 let Some(tab) = this.tabs.iter().find(|t| &t.id == tab_id) else {
                     return div().into_any_element();
                 };
-                let snapshot = tab.render_snapshot(keyword_highlight);
-                let tab_id_clone2 = tab_id.clone();
-                let focus_handle = this.focus_handle.clone();
-                let marked_text = if is_focused {
-                    this.terminal_marked_text.clone()
+                let mut el = if tab.kind == TabKind::Rdp {
+                    let rdp_tab_id = tab_id.clone();
+                    let rdp_has_frame = this
+                        .rdp_surfaces
+                        .get(tab_id)
+                        .is_some_and(|surface| surface.image.is_some());
+                    let rdp_waiting = !rdp_has_frame && tab.disconnected_reason.is_none();
+                    let rdp_view = cx.entity();
+                    let canvas_tab_id = tab_id.clone();
+                    let move_tab_id = tab_id.clone();
+                    let left_down_id = tab_id.clone();
+                    let right_down_id = tab_id.clone();
+                    let mid_down_id = tab_id.clone();
+                    let back_down_id = tab_id.clone();
+                    let fwd_down_id = tab_id.clone();
+                    let left_up_id = tab_id.clone();
+                    let right_up_id = tab_id.clone();
+                    let mid_up_id = tab_id.clone();
+                    let back_up_id = tab_id.clone();
+                    let fwd_up_id = tab_id.clone();
+                    let left_out_id = tab_id.clone();
+                    let right_out_id = tab_id.clone();
+                    let mid_out_id = tab_id.clone();
+                    let back_out_id = tab_id.clone();
+                    let fwd_out_id = tab_id.clone();
+                    let scroll_tab_id = tab_id.clone();
+
+                    div()
+                        .id(gpui::SharedString::from(format!("rdp-pane-{rdp_tab_id}")))
+                        .size_full()
+                        .relative()
+                        .bg(rgb(0x000000))
+                        .overflow_hidden()
+                        .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                            this.on_rdp_mouse_move(&move_tab_id, event, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event, window, cx| {
+                                this.on_rdp_mouse_down(&left_down_id, event, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event, window, cx| {
+                                this.on_rdp_mouse_down(&right_down_id, event, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, event, window, cx| {
+                                this.on_rdp_mouse_down(&mid_down_id, event, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Back),
+                            cx.listener(move |this, event, window, cx| {
+                                this.on_rdp_mouse_down(&back_down_id, event, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Forward),
+                            cx.listener(move |this, event, window, cx| {
+                                this.on_rdp_mouse_down(&fwd_down_id, event, window, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, event, _, cx| {
+                                this.on_rdp_mouse_up(&left_up_id, event, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(move |this, event, _, cx| {
+                                this.on_rdp_mouse_up(&right_up_id, event, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Middle,
+                            cx.listener(move |this, event, _, cx| {
+                                this.on_rdp_mouse_up(&mid_up_id, event, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Navigate(NavigationDirection::Back),
+                            cx.listener(move |this, event, _, cx| {
+                                this.on_rdp_mouse_up(&back_up_id, event, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Navigate(NavigationDirection::Forward),
+                            cx.listener(move |this, event, _, cx| {
+                                this.on_rdp_mouse_up(&fwd_up_id, event, cx);
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, _| {
+                                this.on_rdp_mouse_up_out(&left_out_id, MouseButton::Left);
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, _| {
+                                this.on_rdp_mouse_up_out(&right_out_id, MouseButton::Right);
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, _| {
+                                this.on_rdp_mouse_up_out(&mid_out_id, MouseButton::Middle);
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Navigate(NavigationDirection::Back),
+                            cx.listener(move |this, _, _, _| {
+                                this.on_rdp_mouse_up_out(
+                                    &back_out_id,
+                                    MouseButton::Navigate(NavigationDirection::Back),
+                                );
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Navigate(NavigationDirection::Forward),
+                            cx.listener(move |this, _, _, _| {
+                                this.on_rdp_mouse_up_out(
+                                    &fwd_out_id,
+                                    MouseButton::Navigate(NavigationDirection::Forward),
+                                );
+                            }),
+                        )
+                        .on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+                            this.on_rdp_scroll_wheel(&scroll_tab_id, event, cx);
+                        }))
+                        .child(
+                            canvas(
+                                move |bounds, _window, cx| {
+                                    rdp_view.update(cx, |this, _cx| {
+                                        let (req_w, req_h) = (
+                                            bounds.size.width.as_f32().round().max(0.0) as u32,
+                                            bounds.size.height.as_f32().round().max(0.0) as u32,
+                                        );
+                                        let (adj_w, adj_h) =
+                                            crate::backend::rdp::adjust_rdp_display_size(
+                                                req_w, req_h,
+                                            );
+                                        let target = (u32::from(adj_w), u32::from(adj_h));
+                                        let should_resize = {
+                                            let surface = this
+                                                .rdp_surfaces
+                                                .entry(canvas_tab_id.clone())
+                                                .or_default();
+                                            surface.bounds = Some(bounds);
+                                            if req_w >= 200
+                                                && req_h >= 200
+                                                && surface.last_requested_size != Some(target)
+                                            {
+                                                surface.last_requested_size = Some(target);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if should_resize
+                                            && let Some(tab) = this
+                                                .tabs
+                                                .iter()
+                                                .find(|t| t.id == canvas_tab_id && t.connected)
+                                        {
+                                            tab.send_rdp(crate::backend::rdp::RdpCommand::Resize {
+                                                width: target.0,
+                                                height: target.1,
+                                                scale_factor: 100,
+                                            });
+                                        }
+                                        this.rdp_surfaces.get(&canvas_tab_id).and_then(|surface| {
+                                            surface.image.clone().map(|image| {
+                                                (image, surface.width, surface.height)
+                                            })
+                                        })
+                                    })
+                                },
+                                move |bounds, frame_opt, window, _cx| {
+                                    let Some((image, img_w, img_h)) = frame_opt else {
+                                        return;
+                                    };
+                                    let Some((ox, oy, dw, dh)) =
+                                        crate::backend::rdp::contain_fit_rect(
+                                            bounds.size.width.as_f32(),
+                                            bounds.size.height.as_f32(),
+                                            img_w,
+                                            img_h,
+                                        )
+                                    else {
+                                        return;
+                                    };
+                                    let image_bounds = Bounds::new(
+                                        point(bounds.origin.x + px(ox), bounds.origin.y + px(oy)),
+                                        size(px(dw), px(dh)),
+                                    );
+                                    let _ = window.paint_image(
+                                        image_bounds,
+                                        Corners::default(),
+                                        image,
+                                        0,
+                                        false,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .when(rdp_waiting, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .text_size(ui_rems(0.95))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t!("rdp_waiting_frame").to_string()),
+                                    ),
+                            )
+                        })
+                        .when_some(
+                            this.rdp_surfaces
+                                .get(&rdp_tab_id)
+                                .and_then(|surface| surface.clipboard_notice.clone()),
+                            |d, notice| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .right_3()
+                                        .bottom_3()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(6.))
+                                        .bg(cx.theme().popover)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_size(ui_rems(0.8))
+                                        .text_color(cx.theme().popover_foreground)
+                                        .child(notice),
+                                )
+                            },
+                        )
+                        .into_any_element()
                 } else {
-                    None
+                    let snapshot = tab.render_snapshot(keyword_highlight);
+                    let tab_id_clone2 = tab_id.clone();
+                    let focus_handle = this.focus_handle.clone();
+                    let marked_text = if is_focused {
+                        this.terminal_marked_text.clone()
+                    } else {
+                        None
+                    };
+                    let font_family = this.terminal_font_family.clone();
+                    let font_size = px(this.terminal_font_size);
+                    let line_height = px(this.terminal_line_height());
+                    let cell_width = px(this.terminal_cell_width());
+                    let is_url_hovered = this
+                        .hovered_url
+                        .as_ref()
+                        .is_some_and(|hu| hu.tab_id == *tab_id);
+                    let mut term_el = div()
+                        .size_full()
+                        .pl(px(8.))
+                        .pr(px(TERMINAL_SCROLLBAR_GUTTER))
+                        .overflow_hidden()
+                        .when(is_url_hovered || tab.pointer_on_link(), |d| {
+                            d.cursor_pointer()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.focus_pane_with_id(tab_id_clone2.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child(terminal::element::TerminalElement::new(
+                            terminal::element::TerminalElementConfig {
+                                view: cx.entity(),
+                                focus_handle,
+                                pane_focused: is_focused,
+                                snapshot,
+                                marked_text,
+                                font_family,
+                                font_size,
+                                line_height,
+                                cell_width,
+                                tab_id: tab_id.to_string(),
+                                search_highlights: this.search_highlight_map(
+                                    tab_id,
+                                    cx.theme().danger.opacity(0.35),
+                                    cx.theme().danger.opacity(0.70),
+                                ),
+                            },
+                        ));
+                    let scrollbar = this.terminal_scrollbars.entry(tab_id.clone()).or_default();
+                    term_el = term_el.vertical_scrollbar(scrollbar);
+                    term_el.into_any_element()
                 };
-                let font_family = this.terminal_font_family.clone();
-                let font_size = px(this.terminal_font_size);
-                let line_height = px(this.terminal_line_height());
-                let cell_width = px(this.terminal_cell_width());
-                let is_url_hovered = this
-                    .hovered_url
-                    .as_ref()
-                    .is_some_and(|hu| hu.tab_id == *tab_id);
-                let mut el = div()
-                    .size_full()
-                    .pl(px(8.))
-                    .pr(px(TERMINAL_SCROLLBAR_GUTTER))
-                    .overflow_hidden()
-                    .when(is_url_hovered || tab.pointer_on_link(), |d| {
-                        d.cursor_pointer()
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.focus_pane_with_id(tab_id_clone2.clone());
-                            cx.notify();
-                        }),
-                    )
-                    .child(terminal::element::TerminalElement::new(
-                        terminal::element::TerminalElementConfig {
-                            view: cx.entity(),
-                            focus_handle,
-                            pane_focused: is_focused,
-                            snapshot,
-                            marked_text,
-                            font_family,
-                            font_size,
-                            line_height,
-                            cell_width,
-                            tab_id: tab_id.to_string(),
-                            search_highlights: this.search_highlight_map(
-                                tab_id,
-                                cx.theme().danger.opacity(0.35),
-                                cx.theme().danger.opacity(0.70),
-                            ),
-                        },
-                    ));
-                let scrollbar = this.terminal_scrollbars.entry(tab_id.clone()).or_default();
-                el = el.vertical_scrollbar(scrollbar);
 
                 // When disconnected, overlay a reconnect bar at the top of the terminal.
                 // Uses absolute positioning so the terminal element itself is unchanged,
@@ -5342,40 +5610,45 @@ impl Ashell {
                     .and_then(|tab| tab.disconnected_reason.clone());
                 if let Some(reason) = disconnected_reason {
                     let tab_id_for_reconnect = tab_id.clone();
-                    el = div().size_full().relative().child(el).child(
-                        div().absolute().top_0().left_0().right_0().child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .bg(cx.theme().danger.opacity(0.15))
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .text_size(ui_rems(0.85))
-                                        .text_color(cx.theme().danger)
-                                        .child(
-                                            t!("session_disconnected", "reason" = reason)
-                                                .to_string(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(ui_rems(0.85))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("— {}", t!("press_enter_to_reconnect"))),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.focus_pane_with_id(tab_id_for_reconnect.clone());
-                                        this.retry_disconnected_tab(&tab_id_for_reconnect, cx);
-                                    }),
-                                ),
-                        ),
-                    );
+                    el = div()
+                        .size_full()
+                        .relative()
+                        .child(el)
+                        .child(
+                            div().absolute().top_0().left_0().right_0().child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(cx.theme().danger.opacity(0.15))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .text_size(ui_rems(0.85))
+                                            .text_color(cx.theme().danger)
+                                            .child(
+                                                t!("session_disconnected", "reason" = reason)
+                                                    .to_string(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_rems(0.85))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("— {}", t!("press_enter_to_reconnect"))),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane_with_id(tab_id_for_reconnect.clone());
+                                            this.retry_disconnected_tab(&tab_id_for_reconnect, cx);
+                                        }),
+                                    ),
+                            ),
+                        )
+                        .into_any_element();
                 }
                 let indicator_color = this
                     .tabs
@@ -5392,7 +5665,7 @@ impl Ashell {
                 let has_multiple_panes = this.pane_root.total_panes() > 1;
 
                 if !is_focused {
-                    el = el.opacity(0.85);
+                    el = div().size_full().opacity(0.85).child(el).into_any_element();
                 }
 
                 let mut wrapper = div().size_full();
@@ -5543,10 +5816,12 @@ impl Ashell {
         total_pending: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::session::known_hosts::{HostKeyDecision, HostKeyPromptKind};
+        use crate::session::known_hosts::{HostKeyDecision, HostKeyPromptKind, HostKeyProtocol};
 
         let request_id = prompt.id;
+        let is_rdp = prompt.protocol == HostKeyProtocol::Rdp;
         let is_changed = matches!(prompt.kind, HostKeyPromptKind::Changed { .. });
+        let detail_text = prompt.detail.clone();
         let addr = prompt.display_addr();
         let host_display = if !prompt.session_name.trim().is_empty()
             && prompt.session_name.trim() != addr
@@ -5566,10 +5841,17 @@ impl Ashell {
             HostKeyPromptKind::Unknown => Vec::new(),
         };
 
-        let title = if is_changed {
-            t!("host_key_changed_title").to_string()
-        } else {
-            t!("host_key_verify_title").to_string()
+        let title = match (is_rdp, is_changed) {
+            (true, true) => t!("rdp_cert_changed_title").to_string(),
+            (true, false) => t!("rdp_cert_verify_title").to_string(),
+            (false, true) => t!("host_key_changed_title").to_string(),
+            (false, false) => t!("host_key_verify_title").to_string(),
+        };
+        let desc_text = match (is_rdp, is_changed) {
+            (true, true) => t!("rdp_cert_changed_desc").to_string(),
+            (true, false) => t!("rdp_cert_unknown_desc").to_string(),
+            (false, true) => t!("host_key_changed_desc").to_string(),
+            (false, false) => t!("host_key_unknown_desc").to_string(),
         };
 
         div()
@@ -5666,12 +5948,12 @@ impl Ashell {
                                     .bg(cx.theme().danger.opacity(0.1))
                                     .text_size(ui_rems(0.9))
                                     .text_color(cx.theme().danger)
-                                    .child(t!("host_key_changed_desc").to_string())
+                                    .child(desc_text.clone())
                             } else {
                                 div()
                                     .text_size(ui_rems(0.9))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(t!("host_key_unknown_desc").to_string())
+                                    .child(desc_text)
                             })
                             .child(
                                 v_flex()
@@ -5698,6 +5980,26 @@ impl Ashell {
                                                     .child(host_display),
                                             ),
                                     )
+                                    .when_some(detail_text, |el, detail| {
+                                        el.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_rems(0.8))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(
+                                                            t!("rdp_cert_reason_label").to_string(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_rems(0.85))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(detail),
+                                                ),
+                                        )
+                                    })
                                     .when(!is_changed, |el| {
                                         el.child(
                                             v_flex()
@@ -6160,7 +6462,20 @@ impl Render for Ashell {
             .on_action(cx.listener(|this, _: &crate::OpenSession, window, cx| this.show_selector_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &crate::OpenTransfers, window, cx| this.show_transfers_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &crate::NewSsh, window, cx| this.open_new_ssh_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::OpenSearch, window, cx| this.toggle_search(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::OpenSearch, window, cx| {
+                if window.focused(cx) == Some(this.focus_handle.clone())
+                    && let Some(active_id) = this.active_tab.clone()
+                    && this.tabs.iter().any(|tab| {
+                        tab.id == active_id && tab.kind == TabKind::Rdp && tab.connected
+                    })
+                {
+                    this.send_rdp_ctrl_shortcut(&active_id, 0x0021);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                this.toggle_search(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &crate::ToggleSidebar, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 this.is_layout_reset = false;
@@ -6186,6 +6501,16 @@ impl Render for Ashell {
             }))
             .on_action(cx.listener(|this, _: &crate::Copy, window, cx| {
                 if window.focused(cx) == Some(this.focus_handle.clone()) {
+                    if let Some(active_id) = this.active_tab.clone()
+                        && this.tabs.iter().any(|tab| {
+                            tab.id == active_id && tab.kind == TabKind::Rdp && tab.connected
+                        })
+                    {
+                        this.send_rdp_ctrl_shortcut(&active_id, 0x002E);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(text) = this.active_terminal_selection_text() {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         if let Some(active_id) = &this.active_tab {
@@ -6202,6 +6527,17 @@ impl Render for Ashell {
             }))
             .on_action(cx.listener(|this, _: &crate::Paste, window, cx| {
                 if window.focused(cx) == Some(this.focus_handle.clone()) {
+                    if let Some(active_id) = this.active_tab.clone()
+                        && this.tabs.iter().any(|tab| {
+                            tab.id == active_id && tab.kind == TabKind::Rdp && tab.connected
+                        })
+                    {
+                        this.sync_host_clipboard_to_rdp(&active_id, cx);
+                        this.send_rdp_ctrl_shortcut(&active_id, 0x002F);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(clipboard) = cx.read_from_clipboard() {
                         if let Some(text) = clipboard.text() {
                             this.paste_into_terminal(&text, window, cx);

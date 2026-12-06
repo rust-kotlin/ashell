@@ -264,6 +264,19 @@ pub(crate) enum ServerMonitorView {
     Memory,
 }
 
+#[derive(Default)]
+pub(crate) struct RdpSurfaceState {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) image: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub(crate) bounds: Option<Bounds<Pixels>>,
+    pub(crate) last_requested_size: Option<(u32, u32)>,
+    pub(crate) modifiers: crate::backend::rdp::RdpModifierState,
+    pub(crate) last_clipboard_sig: Option<crate::backend::rdp_clipboard::ClipboardSignature>,
+    pub(crate) clipboard_notice: Option<String>,
+    pub(crate) clipboard_notice_generation: u64,
+}
+
 pub(crate) struct Ashell {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) selector_focus_handle: FocusHandle,
@@ -271,6 +284,7 @@ pub(crate) struct Ashell {
     pub(crate) session_name_input: Entity<InputState>,
     pub(crate) session_group: String,
     pub(crate) port_input: Entity<InputState>,
+    pub(crate) domain_input: Entity<InputState>,
     pub(crate) user_input: Entity<InputState>,
     pub(crate) password_input: Entity<InputState>,
     pub(crate) key_path_input: Entity<InputState>,
@@ -353,9 +367,11 @@ pub(crate) struct Ashell {
     pub(crate) saved_sessions_overflowing: bool,
     pub(crate) connection_progress: Option<ConnectionProgress>,
     pub(crate) host_key_verifier: crate::session::known_hosts::HostKeyVerifier,
+    pub(crate) rdp_cert_verifier: crate::session::known_hosts::RdpCertVerifier,
     pub(crate) pending_host_key_prompts:
         std::collections::VecDeque<crate::session::known_hosts::HostKeyVerificationRequest>,
     pub(crate) host_key_copied_id: Option<u64>,
+    pub(crate) rdp_surfaces: HashMap<String, RdpSurfaceState>,
     pub(crate) check_terminal_directory: bool,
     pub(crate) pending_sftp_path_sync: Option<String>,
     pub(crate) sftp_context_menu: Option<SftpContextMenuState>,
@@ -546,6 +562,8 @@ impl Ashell {
                 .placeholder(t!("port").to_string())
                 .default_value("22")
         });
+        let domain_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("rdp_domain").to_string()));
         let user_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("user").to_string())
@@ -695,6 +713,7 @@ impl Ashell {
             cx.subscribe_in(&host_input, window, Self::on_input_event),
             cx.subscribe_in(&session_name_input, window, Self::on_input_event),
             cx.subscribe_in(&port_input, window, Self::on_input_event),
+            cx.subscribe_in(&domain_input, window, Self::on_input_event),
             cx.subscribe_in(&user_input, window, Self::on_input_event),
             cx.subscribe_in(&password_input, window, Self::on_input_event),
             cx.subscribe_in(&key_path_input, window, Self::on_input_event),
@@ -783,6 +802,9 @@ impl Ashell {
         port_input.update(cx, |input, cx| {
             input.set_placeholder(t!("port").to_string(), window, cx);
         });
+        domain_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("rdp_domain").to_string(), window, cx);
+        });
         user_input.update(cx, |input, cx| {
             input.set_placeholder(t!("user").to_string(), window, cx);
         });
@@ -817,6 +839,7 @@ impl Ashell {
             session_name_input,
             session_group: String::new(),
             port_input,
+            domain_input,
             user_input,
             password_input,
             key_path_input,
@@ -903,8 +926,10 @@ impl Ashell {
             saved_sessions_overflowing: false,
             connection_progress: None,
             host_key_verifier: crate::session::known_hosts::HostKeyVerifier::new(),
+            rdp_cert_verifier: crate::session::known_hosts::RdpCertVerifier::new(),
             pending_host_key_prompts: std::collections::VecDeque::new(),
             host_key_copied_id: None,
+            rdp_surfaces: HashMap::new(),
             check_terminal_directory: true,
             pending_sftp_path_sync: Some("/".into()),
             sftp_context_menu: None,
@@ -1308,6 +1333,7 @@ impl Ashell {
         if previous_tab_id != active_tab_id.as_deref() {
             self.pending_sftp_path_sync = self.active_sftp().map(|sftp| sftp.current_path.clone());
             if let Some(previous_tab_id) = previous_tab_id {
+                self.release_rdp_input(previous_tab_id);
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == previous_tab_id) {
                     tab.report_focus(false);
                 }
@@ -1315,6 +1341,164 @@ impl Ashell {
             self.report_active_terminal_focus(self.window_active);
         }
         self.clear_visible_terminal_notifications();
+    }
+
+    pub(crate) fn drop_rdp_surface(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(surface) = self.rdp_surfaces.remove(tab_id)
+            && let Some(image) = surface.image
+        {
+            cx.defer(move |cx| {
+                cx.drop_image(image, None);
+            });
+        }
+    }
+
+    pub(crate) fn replace_rdp_frame(
+        &mut self,
+        tab_id: &str,
+        width: u32,
+        height: u32,
+        image: std::sync::Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = self.rdp_surfaces.entry(tab_id.to_string()).or_default();
+        surface.width = width;
+        surface.height = height;
+        if let Some(previous) = surface.image.replace(image) {
+            cx.defer(move |cx| {
+                cx.drop_image(previous, None);
+            });
+        }
+    }
+
+    pub(crate) fn release_rdp_input(&mut self, tab_id: &str) {
+        if let Some(surface) = self.rdp_surfaces.get_mut(tab_id) {
+            surface.modifiers = Default::default();
+        }
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && tab.kind == TabKind::Rdp && tab.connected)
+        {
+            tab.send_rdp(crate::backend::rdp::RdpCommand::ReleaseAllInput);
+        }
+    }
+
+    pub(crate) fn show_rdp_clipboard_notice(
+        &mut self,
+        tab_id: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = self.rdp_surfaces.entry(tab_id.to_string()).or_default();
+        surface.clipboard_notice_generation = surface.clipboard_notice_generation.wrapping_add(1);
+        let generation = surface.clipboard_notice_generation;
+        surface.clipboard_notice = Some(text);
+        cx.notify();
+
+        let clear_tab_id = tab_id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(surface) = this.rdp_surfaces.get_mut(&clear_tab_id)
+                    && surface.clipboard_notice_generation == generation
+                {
+                    surface.clipboard_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_host_clipboard_to_rdp(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        use crate::backend::rdp::RdpCommand;
+        use crate::backend::rdp_clipboard::{
+            ClipboardSignature, canonicalize_clipboard_paths, sha256_bytes,
+        };
+
+        let is_connected_rdp = self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == tab_id && tab.kind == TabKind::Rdp && tab.connected);
+        if !is_connected_rdp {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+
+        let mut files: Option<Vec<std::path::PathBuf>> = None;
+        let mut text = String::new();
+        let mut image: Option<&gpui::Image> = None;
+
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::ExternalPaths(ext) if !ext.0.is_empty() && files.is_none() => {
+                    files = Some(ext.0.to_vec());
+                }
+                gpui::ClipboardEntry::String(s) => {
+                    text.push_str(s.text());
+                }
+                gpui::ClipboardEntry::Image(img) if image.is_none() => {
+                    image = Some(img);
+                }
+                _ => {}
+            }
+        }
+
+        let (sig, cmd) = if let Some(paths) = files {
+            let canonical = canonicalize_clipboard_paths(&paths);
+            (
+                ClipboardSignature::Files(canonical),
+                RdpCommand::SetClipboardFiles(paths),
+            )
+        } else if !text.is_empty() {
+            (
+                ClipboardSignature::Text(text.clone()),
+                RdpCommand::SetClipboardText(text),
+            )
+        } else if let Some(img) = image
+            && !img.bytes.is_empty()
+        {
+            (
+                ClipboardSignature::ImageHash(sha256_bytes(&img.bytes)),
+                RdpCommand::SetClipboardImage {
+                    format: img.format,
+                    bytes: img.bytes.clone(),
+                },
+            )
+        } else {
+            return;
+        };
+
+        let surface = self.rdp_surfaces.entry(tab_id.to_string()).or_default();
+        if surface.last_clipboard_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        surface.last_clipboard_sig = Some(sig);
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+            tab.send_rdp(cmd);
+        }
+    }
+
+    pub(crate) fn initial_rdp_dimensions(&self, tab_id: Option<&str>) -> (u32, u32) {
+        let bounds = tab_id
+            .and_then(|id| self.rdp_surfaces.get(id).and_then(|surface| surface.bounds))
+            .or(self.terminal_panel_bounds);
+        if let Some(bounds) = bounds {
+            let w = bounds.size.width.as_f32().round().max(0.0) as u32;
+            let h = bounds.size.height.as_f32().round().max(0.0) as u32;
+            if w >= 200 && h >= 200 {
+                return (w, h);
+            }
+        }
+        (
+            crate::backend::rdp::DEFAULT_RDP_WIDTH,
+            crate::backend::rdp::DEFAULT_RDP_HEIGHT,
+        )
     }
 
     fn report_active_terminal_focus(&self, focused: bool) {
@@ -1332,6 +1516,9 @@ impl Ashell {
         self.sync_window_activation(window);
         if !was_active && self.window_active {
             window.activate_window();
+            if let Some(active_id) = self.active_tab.clone() {
+                self.sync_host_clipboard_to_rdp(&active_id, cx);
+            }
         }
         cx.notify();
     }
@@ -1344,6 +1531,11 @@ impl Ashell {
 
         let became_active = window_active && !self.window_active;
         self.window_active = window_active;
+        if !window_active
+            && let Some(active_id) = self.active_tab.clone()
+        {
+            self.release_rdp_input(&active_id);
+        }
         self.report_active_terminal_focus(window_active);
         if became_active {
             crate::desktop_notification::clear_current_app_delivered_notifications();
@@ -1363,6 +1555,12 @@ impl Ashell {
                         let terminal_notification_activated =
                             this.handle_terminal_notification_activations(window, cx);
                         let activation_changed = this.sync_window_activation(window);
+                        if activation_changed
+                            && this.window_active
+                            && let Some(active_id) = this.active_tab.clone()
+                        {
+                            this.sync_host_clipboard_to_rdp(&active_id, cx);
+                        }
                         let (changed, budget_reached) = this.drain_backend_events(cx);
                         poll_delay = Duration::from_millis(if budget_reached { 1 } else { 16 });
                         this.sample_system_if_due(cx);
@@ -1460,9 +1658,15 @@ impl Ashell {
                     self.pending_host_key_prompts.push_back(request);
                 }
                 BackendEvent::Connected { tab_id } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    let is_rdp = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.connected = true;
                         tab.disconnected_reason = None;
+                        tab.kind == TabKind::Rdp
+                    } else {
+                        false
+                    };
+                    if is_rdp {
+                        self.sync_host_clipboard_to_rdp(&tab_id, cx);
                     }
                     self.check_terminal_directory = true;
                     self.sync_sftp_to_active_tab();
@@ -1641,6 +1845,10 @@ impl Ashell {
                 }
                 BackendEvent::Closed { tab_id, reason } => {
                     self.dismiss_host_key_prompts_for_tab(&tab_id);
+                    if let Some(surface) = self.rdp_surfaces.get_mut(&tab_id) {
+                        surface.modifiers = Default::default();
+                        surface.last_requested_size = None;
+                    }
                     self.terminal_mouse_presses
                         .retain(|_, press| press.tab_id() != tab_id);
                     if self
@@ -1767,6 +1975,96 @@ impl Ashell {
                 }
                 BackendEvent::LocalDirectoryChanged { tab_id, path } => {
                     self.apply_local_directory_change(&tab_id, path);
+                }
+                BackendEvent::RdpFrame {
+                    tab_id,
+                    width,
+                    height,
+                    image,
+                } => {
+                    if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                        self.replace_rdp_frame(&tab_id, width, height, image.0, cx);
+                    } else {
+                        let retired = image.0;
+                        cx.defer(move |cx| {
+                            cx.drop_image(retired, None);
+                        });
+                    }
+                }
+                BackendEvent::RdpClipboardText { tab_id, text } => {
+                    if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                        let surface = self.rdp_surfaces.entry(tab_id).or_default();
+                        surface.last_clipboard_sig = Some(
+                            crate::backend::rdp_clipboard::ClipboardSignature::Text(text.clone()),
+                        );
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
+                BackendEvent::RdpClipboardImage { tab_id, png_bytes } => {
+                    if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                        let hash = crate::backend::rdp_clipboard::sha256_bytes(&png_bytes);
+                        let surface = self.rdp_surfaces.entry(tab_id).or_default();
+                        surface.last_clipboard_sig = Some(
+                            crate::backend::rdp_clipboard::ClipboardSignature::ImageHash(hash),
+                        );
+                        let handled_natively =
+                            match crate::backend::rdp_clipboard::write_host_clipboard_image_native(
+                                &png_bytes,
+                            ) {
+                                Ok(handled) => handled,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "[rdp] native clipboard image write failed, falling back to GPUI: {err:#}"
+                                    );
+                                    false
+                                }
+                            };
+                        if !handled_natively {
+                            let img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes);
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(&img));
+                        }
+                    }
+                }
+                BackendEvent::RdpClipboardFiles {
+                    tab_id,
+                    paths,
+                    file_count,
+                } => {
+                    if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                        let canonical =
+                            crate::backend::rdp_clipboard::canonicalize_clipboard_paths(&paths);
+                        {
+                            let surface = self.rdp_surfaces.entry(tab_id.clone()).or_default();
+                            surface.last_clipboard_sig = Some(
+                                crate::backend::rdp_clipboard::ClipboardSignature::Files(canonical),
+                            );
+                        }
+                        match crate::backend::rdp_clipboard::write_host_clipboard_files(&paths) {
+                            Ok(()) => {
+                                self.show_rdp_clipboard_notice(
+                                    &tab_id,
+                                    t!("rdp_clipboard_files_ready", count = file_count).to_string(),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[rdp:{tab_id}] failed to write downloaded files to host clipboard: {err:#}"
+                                );
+                                self.show_rdp_clipboard_notice(
+                                    &tab_id,
+                                    t!("rdp_clipboard_files_failed", error = err.to_string())
+                                        .to_string(),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+                BackendEvent::RdpClipboardNotice { tab_id, text } => {
+                    if self.tabs.iter().any(|tab| tab.id == tab_id) {
+                        self.show_rdp_clipboard_notice(&tab_id, text, cx);
+                    }
                 }
                 BackendEvent::SyncFinished(result) => {
                     self.sync_in_progress = false;
@@ -2107,6 +2405,27 @@ impl Ashell {
                     self.host_key_verifier.clone(),
                     backend_events.clone(),
                 ),
+                crate::terminal::TabKind::Rdp => {
+                    let (initial_width, initial_height) =
+                        self.initial_rdp_dimensions(Some(&tab_id));
+                    let (adj_w, adj_h) =
+                        crate::backend::rdp::adjust_rdp_display_size(initial_width, initial_height);
+                    let surface = self.rdp_surfaces.entry(tab_id.clone()).or_default();
+                    surface.last_requested_size = Some((u32::from(adj_w), u32::from(adj_h)));
+                    surface.last_clipboard_sig = None;
+                    surface.clipboard_notice = None;
+                    crate::backend::rdp::spawn_rdp_session(
+                        crate::backend::rdp::RdpLaunchOptions {
+                            tab_id: tab_id.clone(),
+                            session: session.clone(),
+                            initial_width,
+                            initial_height,
+                            scale_factor: 100,
+                            cert_verifier: self.rdp_cert_verifier.clone(),
+                            events: backend_events.clone(),
+                        },
+                    )
+                }
                 _ => continue,
             };
 

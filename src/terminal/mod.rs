@@ -38,6 +38,7 @@ pub enum TabKind {
     Local,
     Ssh,
     Serial,
+    Rdp,
 }
 
 const TERMINAL_ACTIVITY_GRACE: Duration = Duration::from_secs(2);
@@ -903,6 +904,29 @@ pub enum BackendEvent {
         path: std::path::PathBuf,
     },
     SyncFinished(crate::sync::SyncResult),
+    RdpFrame {
+        tab_id: String,
+        width: u32,
+        height: u32,
+        image: crate::backend::rdp::RdpFrameImage,
+    },
+    RdpClipboardText {
+        tab_id: String,
+        text: String,
+    },
+    RdpClipboardImage {
+        tab_id: String,
+        png_bytes: Vec<u8>,
+    },
+    RdpClipboardFiles {
+        tab_id: String,
+        paths: Vec<std::path::PathBuf>,
+        file_count: usize,
+    },
+    RdpClipboardNotice {
+        tab_id: String,
+        text: String,
+    },
 }
 
 impl BackendEvent {
@@ -924,7 +948,7 @@ impl BackendEvent {
 /// Every backend instance captures the tab generation that was current when it
 /// was spawned. Reconnecting advances the shared generation before the old
 /// backend is closed, so late events from that backend never reach the UI.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct GuardedBackendEventSender {
     events: Sender<BackendEvent>,
     current_generation: Arc<AtomicU32>,
@@ -979,6 +1003,7 @@ pub enum BackendTx {
     Local(Sender<BackendCommand>),
     Ssh(tokio::sync::mpsc::UnboundedSender<BackendCommand>),
     Serial(tokio::sync::mpsc::UnboundedSender<BackendCommand>),
+    Rdp(tokio::sync::mpsc::UnboundedSender<crate::backend::rdp::RdpCommand>),
     /// A restored session that is waiting for its backend to be started.
     Pending,
 }
@@ -995,7 +1020,18 @@ impl BackendTx {
             Self::Serial(tx) => {
                 let _ = tx.send(command);
             }
+            Self::Rdp(tx) => {
+                if matches!(command, BackendCommand::Close) {
+                    let _ = tx.send(crate::backend::rdp::RdpCommand::Close);
+                }
+            }
             Self::Pending => {}
+        }
+    }
+
+    pub fn send_rdp(&self, command: crate::backend::rdp::RdpCommand) {
+        if let Self::Rdp(tx) = self {
+            let _ = tx.send(command);
         }
     }
 }
@@ -2326,6 +2362,28 @@ impl TerminalTab {
         tab
     }
 
+    pub fn new_rdp(
+        id: String,
+        session: &Session,
+        backend: BackendTx,
+        backend_events: GuardedBackendEventSender,
+    ) -> Self {
+        let mut tab = Self::new(
+            id,
+            session.name.clone(),
+            TabKind::Rdp,
+            format!(
+                "connecting rdp://{}",
+                crate::session::config::format_host_port_authority(&session.host, session.port)
+            ),
+            backend,
+            backend_events,
+        );
+        tab.session = Some(session.clone());
+        tab.connected = false;
+        tab
+    }
+
     fn new(
         id: String,
         title: String,
@@ -2336,6 +2394,11 @@ impl TerminalTab {
     ) -> Self {
         let shared_backend = std::sync::Arc::new(std::sync::Mutex::new(backend));
         let events = backend_events.unguarded_sender();
+        let (init_cols, init_rows) = if kind == TabKind::Rdp {
+            (2, 2)
+        } else {
+            (100, 30)
+        };
         Self {
             id: id.clone(),
             title,
@@ -2353,9 +2416,9 @@ impl TerminalTab {
             pointer: [false; 2],
             output_activity_until: None,
             processor: Processor::new(),
-            term: new_term(100, 30, shared_backend.clone(), id, events.clone()),
-            cols: 100,
-            rows: 30,
+            term: new_term(init_cols, init_rows, shared_backend.clone(), id, events.clone()),
+            cols: init_cols,
+            rows: init_rows,
             layout_font_size: None,
             pty_pixel_size: (0, 0),
             prompt_input: None,
@@ -2606,6 +2669,13 @@ impl TerminalTab {
     pub fn send_backend(&self, command: BackendCommand) {
         if let Ok(backend) = self.backend.lock() {
             backend.send(command);
+        }
+    }
+
+    /// Send an RDP-specific command to the backend when this is an RDP tab.
+    pub fn send_rdp(&self, command: crate::backend::rdp::RdpCommand) {
+        if let Ok(backend) = self.backend.lock() {
+            backend.send_rdp(command);
         }
     }
 

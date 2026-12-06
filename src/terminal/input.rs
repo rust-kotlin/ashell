@@ -7,13 +7,18 @@ use alacritty_terminal::term::{
     cell::{Flags, Hyperlink},
 };
 use gpui::{
-    ClipboardItem, Context, Focusable as _, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Window, px,
+    ClipboardItem, Context, Focusable as _, KeyDownEvent, KeyUpEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, ScrollDelta, ScrollWheelEvent, Window, px,
 };
 
 use crate::{
     Ashell, TerminalBacktabKey, TerminalTabKey,
-    terminal::{BackendCommand, encode_key},
+    backend::rdp::{
+        RdpCommand, RdpModifierState, diff_modifier_operations, key_down_to_rdp_operations,
+        key_up_to_rdp_operations, map_pointer_to_rdp,
+    },
+    terminal::{BackendCommand, TabKind, encode_key},
 };
 
 thread_local! {
@@ -72,6 +77,214 @@ fn update_hover_cell(
 }
 
 impl Ashell {
+    fn active_connected_rdp_tab_id(&self) -> Option<String> {
+        let active_id = self.active_tab.as_ref()?;
+        self.tabs
+            .iter()
+            .find(|tab| &tab.id == active_id && tab.kind == TabKind::Rdp && tab.connected)
+            .map(|tab| tab.id.clone())
+    }
+
+    fn send_rdp_operations(&self, tab_id: &str, ops: Vec<ironrdp_input::Operation>) {
+        if ops.is_empty() {
+            return;
+        }
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id && tab.kind == TabKind::Rdp && tab.connected)
+        {
+            tab.send_rdp(RdpCommand::Input(ops));
+        }
+    }
+
+    fn rdp_pointer_position(&self, tab_id: &str, position: Point<Pixels>) -> Option<ironrdp_input::MousePosition> {
+        let surface = self.rdp_surfaces.get(tab_id)?;
+        let bounds = surface.bounds?;
+        let local_x = (position.x - bounds.origin.x).as_f32();
+        let local_y = (position.y - bounds.origin.y).as_f32();
+        map_pointer_to_rdp(
+            local_x,
+            local_y,
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+            surface.width,
+            surface.height,
+        )
+    }
+
+    fn gpui_button_to_rdp(button: MouseButton) -> ironrdp_input::MouseButton {
+        match button {
+            MouseButton::Left => ironrdp_input::MouseButton::Left,
+            MouseButton::Right => ironrdp_input::MouseButton::Right,
+            MouseButton::Middle => ironrdp_input::MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back) => ironrdp_input::MouseButton::X1,
+            MouseButton::Navigate(NavigationDirection::Forward) => ironrdp_input::MouseButton::X2,
+        }
+    }
+
+    pub(crate) fn on_rdp_mouse_move(
+        &mut self,
+        tab_id: &str,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self.rdp_pointer_position(tab_id, event.position) {
+            self.send_rdp_operations(tab_id, vec![ironrdp_input::Operation::MouseMove(pos)]);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn on_rdp_mouse_down(
+        &mut self,
+        tab_id: &str,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane_with_id(tab_id.to_string());
+        window.focus(&self.focus_handle, cx);
+        self.sync_host_clipboard_to_rdp(tab_id, cx);
+        let mut ops = Vec::with_capacity(2);
+        if let Some(pos) = self.rdp_pointer_position(tab_id, event.position) {
+            ops.push(ironrdp_input::Operation::MouseMove(pos));
+        }
+        ops.push(ironrdp_input::Operation::MouseButtonPressed(
+            Self::gpui_button_to_rdp(event.button),
+        ));
+        self.send_rdp_operations(tab_id, ops);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn on_rdp_mouse_up(
+        &mut self,
+        tab_id: &str,
+        event: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ops = Vec::with_capacity(2);
+        if let Some(pos) = self.rdp_pointer_position(tab_id, event.position) {
+            ops.push(ironrdp_input::Operation::MouseMove(pos));
+        }
+        ops.push(ironrdp_input::Operation::MouseButtonReleased(
+            Self::gpui_button_to_rdp(event.button),
+        ));
+        self.send_rdp_operations(tab_id, ops);
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn on_rdp_mouse_up_out(&mut self, tab_id: &str, button: MouseButton) {
+        self.send_rdp_operations(
+            tab_id,
+            vec![ironrdp_input::Operation::MouseButtonReleased(
+                Self::gpui_button_to_rdp(button),
+            )],
+        );
+    }
+
+    pub(crate) fn on_rdp_scroll_wheel(
+        &mut self,
+        tab_id: &str,
+        event: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ops = Vec::new();
+        if let Some(pos) = self.rdp_pointer_position(tab_id, event.position) {
+            ops.push(ironrdp_input::Operation::MouseMove(pos));
+        }
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(delta) => (
+                (delta.x * 120.0).round().clamp(-256.0, 255.0) as i16,
+                (delta.y * 120.0).round().clamp(-256.0, 255.0) as i16,
+            ),
+            ScrollDelta::Pixels(delta) => (
+                (delta.x.as_f32() * 3.0).round().clamp(-256.0, 255.0) as i16,
+                (delta.y.as_f32() * 3.0).round().clamp(-256.0, 255.0) as i16,
+            ),
+        };
+        if dy != 0 {
+            ops.push(ironrdp_input::Operation::WheelRotations(
+                ironrdp_input::WheelRotations {
+                    is_vertical: true,
+                    rotation_units: dy,
+                },
+            ));
+        }
+        if dx != 0 {
+            ops.push(ironrdp_input::Operation::WheelRotations(
+                ironrdp_input::WheelRotations {
+                    is_vertical: false,
+                    rotation_units: dx,
+                },
+            ));
+        }
+        self.send_rdp_operations(tab_id, ops);
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn send_rdp_ctrl_shortcut(&mut self, tab_id: &str, scancode: u16) {
+        let ctrl_sc = ironrdp_input::Scancode::from_u16(0x001D);
+        let key_sc = ironrdp_input::Scancode::from_u16(scancode);
+        let ctrl_already_held = self
+            .rdp_surfaces
+            .get(tab_id)
+            .is_some_and(|surface| surface.modifiers.control);
+        let mut ops = Vec::with_capacity(4);
+        if !ctrl_already_held {
+            ops.push(ironrdp_input::Operation::KeyPressed(ctrl_sc));
+        }
+        ops.push(ironrdp_input::Operation::KeyPressed(key_sc));
+        ops.push(ironrdp_input::Operation::KeyReleased(key_sc));
+        if !ctrl_already_held {
+            ops.push(ironrdp_input::Operation::KeyReleased(ctrl_sc));
+        }
+        self.send_rdp_operations(tab_id, ops);
+    }
+
+    pub(crate) fn on_terminal_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.active_connected_rdp_tab_id() else {
+            return;
+        };
+        let ops = key_up_to_rdp_operations(&event.keystroke.key);
+        if !ops.is_empty() {
+            self.send_rdp_operations(&tab_id, ops);
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(crate) fn on_terminal_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.link_modifier_pressed = event.modifiers.secondary();
+        let Some(tab_id) = self.active_connected_rdp_tab_id() else {
+            return;
+        };
+        let next = RdpModifierState {
+            shift: event.modifiers.shift,
+            control: event.modifiers.control,
+            alt: event.modifiers.alt,
+            platform: event.modifiers.platform,
+        };
+        let ops = {
+            let surface = self.rdp_surfaces.entry(tab_id.clone()).or_default();
+            diff_modifier_operations(&mut surface.modifiers, next)
+        };
+        if !ops.is_empty() {
+            self.send_rdp_operations(&tab_id, ops);
+            cx.stop_propagation();
+        }
+    }
+
     pub(crate) fn on_terminal_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -87,6 +300,48 @@ impl Ashell {
             .focus_handle(cx)
             .is_focused(window)
         {
+            return;
+        }
+
+        if let Some(tab_id) = self.active_connected_rdp_tab_id() {
+            let mods = event.keystroke.modifiers;
+            if mods.control && !mods.alt && !mods.platform && event.keystroke.key.eq_ignore_ascii_case("v") {
+                self.sync_host_clipboard_to_rdp(&tab_id, cx);
+            }
+            let next_mods = RdpModifierState {
+                shift: mods.shift,
+                control: mods.control,
+                alt: mods.alt,
+                platform: mods.platform,
+            };
+            let mut ops = {
+                let surface = self.rdp_surfaces.entry(tab_id.clone()).or_default();
+                diff_modifier_operations(&mut surface.modifiers, next_mods)
+            };
+            let has_non_shift_mod = mods.control || mods.alt || mods.platform;
+            ops.extend(key_down_to_rdp_operations(
+                &event.keystroke.key,
+                event.keystroke.key_char.as_deref(),
+                has_non_shift_mod,
+            ));
+            if !ops.is_empty() {
+                self.send_rdp_operations(&tab_id, ops);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some(active_id) = self.active_tab.as_deref()
+            && self.tabs.iter().any(|tab| {
+                tab.id == active_id
+                    && tab.kind == TabKind::Rdp
+                    && !tab.connected
+                    && tab.disconnected_reason.is_none()
+            })
+        {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
 
@@ -237,6 +492,19 @@ impl Ashell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab_id) = self.active_connected_rdp_tab_id() {
+            let tab_sc = ironrdp_input::Scancode::from_u16(0x000F);
+            self.send_rdp_operations(
+                &tab_id,
+                vec![
+                    ironrdp_input::Operation::KeyPressed(tab_sc),
+                    ironrdp_input::Operation::KeyReleased(tab_sc),
+                ],
+            );
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         self.send_terminal_input(vec![b'\t'], window, cx);
     }
 
@@ -246,6 +514,27 @@ impl Ashell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tab_id) = self.active_connected_rdp_tab_id() {
+            let shift_sc = ironrdp_input::Scancode::from_u16(0x002A);
+            let tab_sc = ironrdp_input::Scancode::from_u16(0x000F);
+            let shift_held = self
+                .rdp_surfaces
+                .get(&tab_id)
+                .is_some_and(|surface| surface.modifiers.shift);
+            let mut ops = Vec::with_capacity(4);
+            if !shift_held {
+                ops.push(ironrdp_input::Operation::KeyPressed(shift_sc));
+            }
+            ops.push(ironrdp_input::Operation::KeyPressed(tab_sc));
+            ops.push(ironrdp_input::Operation::KeyReleased(tab_sc));
+            if !shift_held {
+                ops.push(ironrdp_input::Operation::KeyReleased(shift_sc));
+            }
+            self.send_rdp_operations(&tab_id, ops);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         self.send_terminal_input(b"\x1b[Z".to_vec(), window, cx);
     }
 
