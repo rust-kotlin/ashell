@@ -188,9 +188,12 @@ jobs:
             "$APP" "dist/${PACKAGE_BASENAME}-portable.zip"
           ditto "$APP" "$DMG_ROOT/ashell.app"
           ln -s /Applications "$DMG_ROOT/Applications"
+          DMG_SIZE_MB=$(( $(du -sm "$DMG_ROOT" | awk '{print $1}') + 64 ))
           hdiutil create \
             -volname "ashell ${VERSION}" \
             -srcfolder "$DMG_ROOT" \
+            -fs HFS+ \
+            -size "${DMG_SIZE_MB}m" \
             -ov \
             -format UDZO \
             "dist/${PACKAGE_BASENAME}.dmg"
@@ -432,9 +435,12 @@ jobs:
             "$APP" "dist/${PACKAGE_BASENAME}-portable.zip"
           ditto "$APP" "$DMG_ROOT/ashell.app"
           ln -s /Applications "$DMG_ROOT/Applications"
+          DMG_SIZE_MB=$(( $(du -sm "$DMG_ROOT" | awk '{print $1}') + 64 ))
           hdiutil create \
             -volname "ashell ${VERSION}" \
             -srcfolder "$DMG_ROOT" \
+            -fs HFS+ \
+            -size "${DMG_SIZE_MB}m" \
             -ov \
             -format UDZO \
             "dist/${PACKAGE_BASENAME}.dmg"
