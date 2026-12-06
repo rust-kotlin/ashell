@@ -6,17 +6,7 @@
 
 `ashell` is a modern, GPUI Component-based desktop terminal client written in Rust.
 
-This project focuses on providing a high-performance and visually appealing shell workspace by combining local and remote environments with a rich set of built-in features. 
-
-## 🚀 v0.4 Major Upgrades
-
-v0.4 builds on the v0.3 foundation and focuses on more capable workspace operations and a smoother daily workflow:
-- ✨ **Keybinding Management**: View and edit common shortcuts from the settings UI with conflict hints.
-- ✨ **Settings Page Polish**: A more compact and clearer settings experience with improved layout and interaction flow.
-- ✨ **Multi-Pane Tabs with a tmux-like Workflow**: A single tab can now host multiple panes, with split, focus, and switching actions for a tmux-inspired experience.
-- ✨ **Transfer History Improvements**: The transfer history panel now presents richer task details, making upload and download activity easier to review.
-- ✨ **SSH Passphrase Support**: Private keys can now store a passphrase, and SSH connections will use it automatically.
-- ✨ **Terminal Rendering Enhancements**: Terminal rendering now handles Block Elements and similar custom glyphs more completely.
+This project focuses on providing a high-performance and visually appealing shell workspace by combining local and remote environments with a rich set of built-in features.
 
 ## Download
 
@@ -72,7 +62,7 @@ The installer is not yet signed with a commercial code-signing certificate, so W
 
 The current version provides a fully-featured GPUI-native workspace:
 
-- **Local & Remote Sessions:** Open local terminal tabs or connect to remote servers via SSH.
+- **Local & Remote Sessions:** Open local terminal tabs or connect via SSH, serial port, and RDP remote desktop.
 - **Advanced SSH Authentication:** Supports both password-based and key-based (file path or inline) SSH connections.
 - **Session Management:** Easily save, reopen, edit, and remove your SSH sessions.
 - **SFTP Integration:** Built-in SFTP file manager to browse, upload, download, and manage remote files.
@@ -81,6 +71,8 @@ The current version provides a fully-featured GPUI-native workspace:
 - **Theming System:** Switch between multiple GPUI Component themes directly from the top toolbar.
 - **Embedded Fonts:** Uses embedded Maple Mono NF CN fonts out-of-the-box for excellent CJK character and Nerd Font icon support.
 - **v0.3 Core Enhancements:** Global font and font-size controls, concurrent SFTP transfers, persistent layout state, disconnect awareness, hot-swappable i18n, and smart terminal right-click copy/paste.
+- **v0.4 Core Enhancements:** Multi-pane tabs with a tmux-like workflow, keybinding management with conflict hints, SSH private key passphrase and `~/.ssh/config` support, serial port sessions, hardware-encrypted local config with import/export, richer transfer history, and improved custom glyph rendering.
+- **v0.5 Core Enhancements:** Connection groups and collapsible sidebar, native application menus, OSC 9/99/777/BEL terminal notifications, OSC 7 automatic SFTP directory sync, Kitty Graphics inline image rendering, terminal mouse tracking with OSC 8/22 hyperlinks, 0.5px font-size stepping, independent `known_hosts` SSH host-key verification, and native RDP remote desktop (with TLS certificate TOFU verification, dynamic resolution, and bidirectional text/image/file clipboard).
 
 ## Run
 
