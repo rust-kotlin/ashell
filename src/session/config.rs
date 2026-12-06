@@ -1621,13 +1621,76 @@ pub struct EnvProxy {
 
 pub static ENV_PROXY: OnceLock<Option<EnvProxy>> = OnceLock::new();
 
+pub(crate) fn normalize_host_literal(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+pub(crate) fn format_host_port_authority(host: &str, port: u16) -> String {
+    let clean = normalize_host_literal(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+fn validate_http_connect_status(header_bytes: &[u8]) -> Result<()> {
+    let header_str = String::from_utf8_lossy(header_bytes);
+    let status_line = header_str
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if version.starts_with("HTTP/") && code == "200" {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("HTTP proxy CONNECT failed: {status_line}"))
+    }
+}
+
+async fn read_http_connect_response<S>(stream: &mut S) -> Result<()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_HTTP_CONNECT_HEADER_BYTES: usize = 16 * 1024;
+    let mut header = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+
+    loop {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(anyhow::anyhow!(
+                "HTTP proxy closed connection before completing CONNECT response"
+            ));
+        }
+        header.push(byte[0]);
+        if header.ends_with(b"\r\n\r\n") {
+            return validate_http_connect_status(&header);
+        }
+        if header.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
+            return Err(anyhow::anyhow!(
+                "HTTP proxy CONNECT response header exceeded {MAX_HTTP_CONNECT_HEADER_BYTES} bytes"
+            ));
+        }
+    }
+}
+
 pub async fn connect_proxy(session: &Session) -> Result<Box<dyn ProxyStream>> {
-    let target_host = session.host.clone();
+    let target_host = normalize_host_literal(&session.host).to_string();
     let target_port = session.port;
     let session = session.clone();
 
     let connect_fut = async move {
-        let target_host = &target_host;
+        let target_host = target_host.as_str();
         let config = ConfigStore::load().unwrap_or_else(|_| ConfigStore::in_memory());
         let (proxy_type, proxy_host, proxy_port, proxy_user, proxy_password) = {
             if !session.proxy_type.is_empty() && session.proxy_type != "none" {
@@ -1668,21 +1731,21 @@ pub async fn connect_proxy(session: &Session) -> Result<Box<dyn ProxyStream>> {
             }
         };
 
-        if proxy_type != "none" && (proxy_host.is_empty() || proxy_port.is_none()) {
-            let addr = format!("{}:{}", target_host, target_port);
-            let stream = tokio::net::TcpStream::connect(&addr).await?;
+        let clean_proxy_host = normalize_host_literal(&proxy_host);
+
+        if proxy_type != "none" && (clean_proxy_host.is_empty() || proxy_port.is_none()) {
+            let stream = tokio::net::TcpStream::connect((target_host, target_port)).await?;
             return Ok(Box::new(stream) as Box<dyn ProxyStream>);
         }
 
         match proxy_type.as_str() {
             "socks5" | "socks5h" => {
                 let proxy_port = proxy_port.unwrap_or(1080);
-                let proxy_addr = format!("{}:{}", proxy_host, proxy_port);
 
                 if !proxy_user.is_empty() {
                     let stream = tokio_socks::tcp::Socks5Stream::connect_with_password(
-                        proxy_addr.as_str(),
-                        (target_host.as_str(), target_port),
+                        (clean_proxy_host, proxy_port),
+                        (target_host, target_port),
                         &proxy_user,
                         &proxy_password,
                     )
@@ -1691,8 +1754,8 @@ pub async fn connect_proxy(session: &Session) -> Result<Box<dyn ProxyStream>> {
                     Ok(Box::new(stream) as Box<dyn ProxyStream>)
                 } else {
                     let stream = tokio_socks::tcp::Socks5Stream::connect(
-                        proxy_addr.as_str(),
-                        (target_host.as_str(), target_port),
+                        (clean_proxy_host, proxy_port),
+                        (target_host, target_port),
                     )
                     .await
                     .map_err(|e| anyhow::anyhow!("SOCKS5 proxy connection failed: {}", e))?;
@@ -1701,16 +1764,15 @@ pub async fn connect_proxy(session: &Session) -> Result<Box<dyn ProxyStream>> {
             }
             "http" => {
                 let proxy_port = proxy_port.unwrap_or(8080);
-                let proxy_addr = format!("{}:{}", proxy_host, proxy_port);
 
                 use tokio::io::AsyncWriteExt;
-                let mut stream = tokio::net::TcpStream::connect(&proxy_addr)
+                let mut stream = tokio::net::TcpStream::connect((clean_proxy_host, proxy_port))
                     .await
                     .map_err(|e| anyhow::anyhow!("HTTP proxy connection failed: {}", e))?;
 
+                let authority = format_host_port_authority(target_host, target_port);
                 let mut request = format!(
-                    "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n",
-                    target_host, target_port, target_host, target_port
+                    "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
                 );
                 if !proxy_user.is_empty() {
                     use base64::Engine as _;
@@ -1721,19 +1783,13 @@ pub async fn connect_proxy(session: &Session) -> Result<Box<dyn ProxyStream>> {
                 request.push_str("\r\n");
 
                 stream.write_all(request.as_bytes()).await?;
-
-                let mut response = [0u8; 1024];
-                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut response).await?;
-                let resp_str = String::from_utf8_lossy(&response[..n]);
-                if !resp_str.contains("200") && !resp_str.contains("established") {
-                    return Err(anyhow::anyhow!("HTTP proxy CONNECT failed: {}", resp_str));
-                }
+                stream.flush().await?;
+                read_http_connect_response(&mut stream).await?;
 
                 Ok(Box::new(stream) as Box<dyn ProxyStream>)
             }
             _ => {
-                let addr = format!("{}:{}", target_host, target_port);
-                let stream = tokio::net::TcpStream::connect(&addr).await?;
+                let stream = tokio::net::TcpStream::connect((target_host, target_port)).await?;
                 Ok(Box::new(stream) as Box<dyn ProxyStream>)
             }
         }
@@ -2281,5 +2337,48 @@ mod tests {
         let mut store = ConfigStore::in_memory();
         store.set_key_binding("OpenSettings", "none");
         assert_eq!(store.key_bindings().get("OpenSettings").unwrap(), "none");
+    }
+
+    #[test]
+    fn host_normalization_and_http_connect_response_parsing() {
+        assert_eq!(normalize_host_literal(" [2001:db8::1] "), "2001:db8::1");
+        assert_eq!(normalize_host_literal("2001:db8::1"), "2001:db8::1");
+        assert_eq!(
+            format_host_port_authority("2001:db8::1", 3389),
+            "[2001:db8::1]:3389"
+        );
+        assert_eq!(
+            format_host_port_authority("[2001:db8::1]", 3389),
+            "[2001:db8::1]:3389"
+        );
+        assert_eq!(
+            format_host_port_authority("rdp.example.test", 3389),
+            "rdp.example.test:3389"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Valid response leaves trailing RDP bytes untouched in the stream.
+            let mut valid = std::io::Cursor::new(
+                b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\n\x03\x00\x00\x13"
+                    .to_vec(),
+            );
+            read_http_connect_response(&mut valid).await.unwrap();
+            let pos = valid.position() as usize;
+            assert_eq!(&valid.into_inner()[pos..], b"\x03\x00\x00\x13");
+
+            // 400 response containing "200" in header must be rejected.
+            let mut bad_with_200 = std::io::Cursor::new(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 200\r\n\r\n".to_vec(),
+            );
+            assert!(read_http_connect_response(&mut bad_with_200).await.is_err());
+
+            // Truncated response must fail.
+            let mut truncated = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n".to_vec());
+            assert!(read_http_connect_response(&mut truncated).await.is_err());
+        });
     }
 }
