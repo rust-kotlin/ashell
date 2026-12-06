@@ -172,6 +172,18 @@ impl Ashell {
         rust_i18n::set_locale(&active_locale);
         gpui_component::set_locale(&active_locale);
         crate::app::system_menu::set_app_menus(cx);
+        self.host_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("host").to_string(), window, cx);
+        });
+        self.port_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("port").to_string(), window, cx);
+        });
+        self.user_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("user").to_string(), window, cx);
+        });
+        self.password_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("password").to_string(), window, cx);
+        });
         self.connection_filter_input.update(cx, |input, cx| {
             input.set_placeholder(t!("filter_connections").to_string(), window, cx);
         });

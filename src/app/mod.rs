@@ -541,8 +541,16 @@ impl Ashell {
         let host_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("host")));
         let session_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("name (optional)"));
-        let port_input = cx.new(|cx| InputState::new(window, cx).default_value("22"));
-        let user_input = cx.new(|cx| InputState::new(window, cx).default_value("root"));
+        let port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("port").to_string())
+                .default_value("22")
+        });
+        let user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("user").to_string())
+                .default_value("root")
+        });
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("password"))
@@ -769,6 +777,18 @@ impl Ashell {
         }
         rust_i18n::set_locale(&active_locale);
         gpui_component::set_locale(&active_locale);
+        host_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("host").to_string(), window, cx);
+        });
+        port_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("port").to_string(), window, cx);
+        });
+        user_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("user").to_string(), window, cx);
+        });
+        password_input.update(cx, |input, cx| {
+            input.set_placeholder(t!("password").to_string(), window, cx);
+        });
         connection_filter_input.update(cx, |input, cx| {
             input.set_placeholder(t!("filter_connections").to_string(), window, cx);
         });
